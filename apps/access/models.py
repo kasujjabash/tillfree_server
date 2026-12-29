@@ -138,6 +138,8 @@ class Invitation(TenantModel):
     email = models.EmailField(max_length=254)
     full_name = models.CharField(max_length=200, blank=True)
     token_hash = models.CharField(max_length=64, unique=True)
+    # The token behind a temporary password. Unlike the emailed one it proves no inbox.
+    handover_hash = models.CharField(max_length=64, blank=True, db_index=True)
     template_key = models.CharField(max_length=50, null=True, blank=True)  # noqa: DJ001 - NULL means 'custom role' (check constraint)
     role = models.ForeignKey(
         Role, on_delete=models.PROTECT, null=True, blank=True, related_name="invitations"

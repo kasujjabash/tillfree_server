@@ -65,6 +65,7 @@ def test_reading_other_tenants_object_by_id_is_404(two_orgs, client_for, route):
         ("roles", "delete", "", None),
         ("role-assignments", "delete", "", None),
         ("invitations", "post", "revoke/", None),
+        ("invitations", "post", "temporary-password/", None),
         ("support-grants", "post", "approve/", None),
     ],
 )
@@ -444,6 +445,11 @@ def clinics(new_org, add_member, client_for):
         ("post", "patients/{patient}/care-team/"),
         ("post", "patients/{patient}/care-team/{care}/end/"),
         ("get", "patients/{patient}/access-log/"),
+        ("get", "patients/{patient}/activity/"),
+        ("get", "patients/{patient}/documents/"),
+        ("post", "patients/{patient}/documents/"),
+        ("get", "patients/{patient}/documents/{care}/"),
+        ("delete", "patients/{patient}/documents/{care}/"),
         ("get", "appointments/{appointment}/"),
         ("patch", "appointments/{appointment}/"),
         ("post", "appointments/{appointment}/confirm/"),
@@ -461,7 +467,9 @@ def test_healthcare_objects_of_other_tenants_are_404(clinics, method, path):
 def test_healthcare_lists_and_references_stay_inside_the_tenant(clinics):
     client, branch, records = clinics
     assert client.get("/api/v1/patients/").json()["results"] == []
-    assert client.get("/api/v1/consent-forms/").json()["results"] == []
+    # Their own standard wording, not the other clinic's form.
+    forms = client.get("/api/v1/consent-forms/").json()["results"]
+    assert len(forms) == 1 and forms[0]["id"] != str(records["form"].id)
     for terms in ({"query": "B patient"}, {"phone": "+256712345678"}):
         found = client.post("/api/v1/patients/search/", terms, format="json")
         assert found.status_code == 200 and found.json()["results"] == []

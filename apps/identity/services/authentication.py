@@ -15,6 +15,7 @@ from common.exceptions import BusinessRuleViolation, RateLimitedError
 from .. import login_protection
 from ..models import OneTimeToken, User, UserManager
 from ..tokens import hash_token, new_opaque_token
+from . import first_access
 from .mfa import InvalidMFACode, confirmed_device, verify_second_factor
 from .sessions import ClientInfo, IssuedTokens, start_session
 
@@ -36,6 +37,7 @@ class InvalidMFAChallenge(BusinessRuleViolation):
 class LoginResult:
     tokens: IssuedTokens | None = None
     mfa_token: str | None = None
+    invitation_token: str | None = None  # a temporary password: choose your own first
 
 
 def _account_email(identifier: str) -> str:
@@ -95,6 +97,9 @@ def login(
     # refuses inactive accounts.
     user = authenticate(request, username=email, password=password)
     if user is None:
+        if token := first_access.redeem(email, password):
+            login_protection.clear(email)
+            return LoginResult(invitation_token=token)
         login_protection.record_failure(email)
         record(
             "auth.login.failed",

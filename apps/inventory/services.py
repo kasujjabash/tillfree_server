@@ -7,7 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import DecimalField, F, Q, QuerySet, Sum, Value
+from django.db.models import Count, DecimalField, F, Q, QuerySet, Sum, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
@@ -357,6 +357,43 @@ def alerts(
         ).order_by("expiry_date")
     ]
     return StockAlerts(low_stock=low, expiring=expiring, expired=expired)
+
+
+def summary(
+    *, branch_ids: set[UUID] | None, today: date, expiring_days: int = 30, preview: int = 5
+) -> dict[str, Any]:
+    """Counts for the dashboard, and the few products that need restocking first.
+    ``branch_ids`` None means every branch."""
+    in_reach = Q() if branch_ids is None else Q(batches__branch_id__in=branch_ids)
+    low = (
+        Product.objects.filter(is_active=True, track_stock=True)
+        .annotate(
+            on_hand=Coalesce(
+                Sum("batches__quantity_remaining", filter=in_reach),
+                Value(Decimal(0)),
+                output_field=QTY_FIELD,
+            )
+        )
+        .filter(on_hand__lte=F("reorder_level"))
+    )
+    counts = low.aggregate(total=Count("id"), out=Count("id", filter=Q(on_hand__lte=0)))
+    dated = batches(branch_ids=branch_ids).aggregate(
+        expired=Count("id", filter=Q(expiry_date__lt=today)),
+        expiring=Count(
+            "id",
+            filter=Q(expiry_date__range=(today, today + timedelta(days=expiring_days))),
+        ),
+    )
+    return {
+        "low": counts["total"] - counts["out"],
+        "out": counts["out"],
+        **dated,
+        "restock": list(
+            low.order_by("on_hand", "name").values("id", "sku", "name", "on_hand", "reorder_level")[
+                :preview
+            ]
+        ),
+    }
 
 
 def valuation(*, branch: Branch | None = None) -> dict[str, Any]:

@@ -1,0 +1,11 @@
+{% autoescape off %}Hello {{ user.get_short_name }},
+
+Your code is:
+
+{{ code }}
+
+Type it in {{ product_name }} to continue. It works for 10 minutes.
+
+Never give this code to anyone, even someone who says they work for {{ product_name }}. If you did not ask for it, change your password.
+
+— The {{ product_name }} team{% endautoescape %}

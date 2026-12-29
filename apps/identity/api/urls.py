@@ -20,6 +20,8 @@ auth_urlpatterns = [
     path("mfa/totp/setup/", views.TOTPSetupView.as_view(), name="auth-totp-setup"),
     path("mfa/totp/confirm/", views.TOTPConfirmView.as_view(), name="auth-totp-confirm"),
     path("mfa/totp/disable/", views.TOTPDisableView.as_view(), name="auth-totp-disable"),
+    path("mfa/email/send/", views.EmailCodeSendView.as_view(), name="auth-email-code-send"),
+    path("mfa/email/verify/", views.EmailCodeVerifyView.as_view(), name="auth-email-code-verify"),
     path("mfa/recovery-codes/", views.RecoveryCodesView.as_view(), name="auth-recovery-codes"),
 ]
 

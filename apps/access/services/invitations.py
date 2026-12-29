@@ -11,12 +11,21 @@ from uuid import UUID
 
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from apps.audit.public import record
 from apps.events.public import publish
-from apps.identity.public import ClientInfo, IssuedTokens, User, UserManager, start_session
+from apps.identity.public import (
+    ClientInfo,
+    IssuedTokens,
+    User,
+    UserManager,
+    issue_temporary_password,
+    start_session,
+    withdraw_temporary_password,
+)
 from apps.organisations.public import Branch
 from apps.subscriptions.public import ensure_within_limit, entitlements_for
 from common.exceptions import BusinessRuleViolation, ConflictError, PermissionDeniedError
@@ -155,11 +164,47 @@ def resend_invitation(ctx: AccessContext, invitation: Invitation) -> Invitation:
 
 
 @transaction.atomic
+def create_temporary_password(ctx: AccessContext, invitation: Invitation) -> tuple[str, datetime]:
+    """For someone who can't get the email. Shown once; a new one replaces the old. They must
+    choose their own password before the account exists."""
+    if invitation.status != Invitation.Status.PENDING:
+        raise ConflictError(
+            _("Only pending invitations can have a temporary password."), code="not_pending"
+        )
+    if User.objects.filter(email=invitation.email).exists():
+        raise ConflictError(
+            _(
+                "This person already has a Tillfree account. They accept with the emailed link "
+                "and their own password."
+            ),
+            code="account_exists",
+        )
+    raw, invitation.handover_hash = _new_token(ctx.organisation_id)
+    invitation.expires_at = timezone.now() + INVITATION_TTL
+    invitation.save(update_fields=["handover_hash", "expires_at", "updated_at"])
+    password = issue_temporary_password(
+        email=invitation.email,
+        token=raw,
+        reference=str(invitation.id),
+        expires_at=invitation.expires_at,
+    )
+    record(
+        "invitation.temporary_password_created",
+        organisation_id=ctx.organisation_id,
+        actor_id=ctx.user_id,
+        resource_type="invitation",
+        resource_id=invitation.id,
+    )
+    return password, invitation.expires_at
+
+
+@transaction.atomic
 def revoke_invitation(ctx: AccessContext, invitation: Invitation) -> Invitation:
     if invitation.status != Invitation.Status.PENDING:
         raise ConflictError(_("Only pending invitations can be revoked."), code="not_pending")
     invitation.status = Invitation.Status.REVOKED
     invitation.save(update_fields=["status", "updated_at"])
+    withdraw_temporary_password(str(invitation.id))
     record(
         "invitation.revoked",
         organisation_id=ctx.organisation_id,
@@ -184,7 +229,7 @@ def _pending(raw: str) -> Invitation:
     invitation = (
         Invitation.objects.select_for_update(of=("self",))
         .select_related("organisation", "role", "branch", "invited_by")
-        .filter(token_hash=hash_secret(raw))
+        .filter(Q(token_hash=hash_secret(raw)) | Q(handover_hash=hash_secret(raw)))
         .first()
     )
     if (
@@ -213,7 +258,11 @@ def preview_invitation(raw: str) -> InvitationPreview:
         )
 
 
-def _accept(invitation: Invitation, user: User) -> Membership:
+def _proves_inbox(invitation: Invitation, raw: str) -> bool:
+    return invitation.token_hash == hash_secret(raw)
+
+
+def _accept(invitation: Invitation, user: User, *, proves_inbox: bool) -> Membership:
     if user.email != invitation.email:
         raise PermissionDeniedError(
             _("This invitation was sent to a different email address."),
@@ -262,7 +311,8 @@ def _accept(invitation: Invitation, user: User) -> Membership:
     invitation.accepted_at = now
     invitation.accepted_by = user
     invitation.save(update_fields=["status", "accepted_at", "accepted_by", "updated_at"])
-    if user.email_verified_at is None:  # the emailed token proves the inbox
+    withdraw_temporary_password(str(invitation.id))
+    if proves_inbox and user.email_verified_at is None:  # the emailed token proves the inbox
         user.email_verified_at = now
         user.save(update_fields=["email_verified_at", "updated_at"])
     publish(
@@ -285,13 +335,14 @@ def _accept(invitation: Invitation, user: User) -> Membership:
 def accept_invitation(user: User, raw: str) -> Membership:
     organisation_id = _parse(raw)
     with tenant_context(organisation_id), user_context(user.id):
-        return _accept(_pending(raw), user)
+        invitation = _pending(raw)
+        return _accept(invitation, user, proves_inbox=_proves_inbox(invitation, raw))
 
 
 def accept_invitation_as_new_user(
     raw: str, *, full_name: str, password: str, client: ClientInfo
 ) -> IssuedTokens:
-    """Create the invitee's account (email already proven) and sign them in."""
+    """Create the invitee's account and sign them in."""
     organisation_id = _parse(raw)
     with transaction.atomic():
         with tenant_context(organisation_id):
@@ -305,5 +356,6 @@ def accept_invitation_as_new_user(
         validate_password(password, user=User(email=email, full_name=full_name))
         user = User.objects.create_user(email, password, full_name=full_name)
         with tenant_context(organisation_id), user_context(user.id):
-            _accept(_pending(raw), user)
+            invitation = _pending(raw)
+            _accept(invitation, user, proves_inbox=_proves_inbox(invitation, raw))
         return start_session(user, amr=["pwd"], client=client)

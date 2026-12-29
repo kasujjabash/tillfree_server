@@ -1,12 +1,18 @@
+import re
 import uuid
+from datetime import timedelta
 
 import pytest
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 
 from apps.audit.models import AuditEvent
 from apps.healthcare.models import Consent, Patient, PatientAccessLog
+from apps.identity.models import AuthSession
 from common.tenancy.context import tenant_context
+from conftest import run_industry
+from tests.commerce import branch
 
 pytestmark = pytest.mark.django_db
 URL = "/api/v1/patients/"
@@ -32,7 +38,11 @@ def test_register_encrypts_details_and_records_consent(clinic):
     assert created["number"].startswith("PT-") and created["number"].endswith("-000001")
     assert created["current_consent"]["granted"] and created["current_consent"]["form_version"] == 1
     opened = desk.get(f"{URL}{created['id']}/")
-    assert opened.json()["allergies"] == "penicillin" and opened.json()["nin"] == "CM9001234567AB"
+    # The front desk can write clinical information down, but not read it back.
+    assert opened.json()["allergies"] is None and opened.json()["has_clinical_info"]
+    lead = clinic.staff("healthcare_clinical_lead")
+    assert lead.get(f"{URL}{created['id']}/").json()["allergies"] == "penicillin"
+    assert opened.json()["nin"] == "CM9001234567AB"
     assert opened["Cache-Control"] == "private, no-store"
     with tenant_context(clinic.org.id), connection.cursor() as cursor:
         cursor.execute("SELECT row_to_json(p)::text FROM healthcare_patient p")
@@ -118,18 +128,82 @@ def test_exact_birth_date_replaces_the_estimate(clinic):
 
 # ------------------------------------------------------------------ who may see whom
 @pytest.mark.security
-def test_owner_and_administrator_see_no_patients(clinic):
+def test_administrator_sees_no_patients(clinic):
     patient = clinic.register(clinic.staff("healthcare_receptionist"))
-    for client in (clinic.owner, clinic.staff("administrator")):
-        assert client.get(URL).status_code == 403
-        assert client.get(f"{URL}{patient['id']}/").status_code == 403
+    client = clinic.staff("administrator")
+    assert client.get(URL).status_code == 403
+    assert client.get(f"{URL}{patient['id']}/").status_code == 403
+
+
+@pytest.mark.security
+def test_owner_runs_the_front_desk_but_never_sees_flags(clinic):
+    patient = clinic.register(clinic.owner)
+    one = f"{URL}{patient['id']}/"
+    assert names(clinic.owner.get(URL)) == ["Amina Nakato"]
+    assert clinic.owner.get(one).status_code == 200
+    assert clinic.owner.patch(one, {"full_name": "X"}, format="json").status_code == 200
+    assert clinic.book(clinic.owner, patient).status_code == 201
+    assert clinic.owner.get(f"{one}sensitive-flags/").status_code == 403
+    log = clinic.staff("healthcare_clinical_lead").get(f"{one}access-log/?action=view").json()
+    assert len(log["results"]) == 1  # the owner's visit is on record
 
 
 @pytest.mark.security
 def test_two_step_verification_is_required(clinic):
     desk = clinic.staff("healthcare_receptionist", mfa=False)
     response = desk.get(URL)
-    assert response.status_code == 403 and response.json()["code"] == "mfa_required"
+    assert response.status_code == 403 and response.json()["code"] == "email_code_required"
+
+
+def _enter_email_code(client, mailbox, capture):
+    with capture(execute=True):
+        sent = client.post("/api/v1/auth/mfa/email/send/")
+    assert sent.status_code == 202 and sent.json()["sent_to"] == mailbox[-1].to[0]
+    code = re.findall(r"^\d{6}$", mailbox[-1].body, re.M)[0]
+    return client.post("/api/v1/auth/mfa/email/verify/", {"code": code}, format="json")
+
+
+@pytest.mark.security
+def test_an_email_code_opens_patients_to_staff_for_a_month(
+    clinic, mailoutbox, django_capture_on_commit_callbacks
+):
+    desk = clinic.staff("healthcare_receptionist", mfa=False)
+    entered = _enter_email_code(desk, mailoutbox, django_capture_on_commit_callbacks)
+    assert entered.status_code == 200
+    clinic.register(desk)
+    assert names(desk.get(URL)) == ["Amina Nakato"]
+    for days, status in ((29, 200), (30, 403)):
+        entered_at = timezone.now() - timedelta(days=days)
+        AuthSession.objects.filter(user=desk.user).update(email_code_at=entered_at)
+        assert desk.get(URL).status_code == status
+    assert desk.get(URL).json()["code"] == "email_code_required"
+
+
+@pytest.mark.security
+def test_an_email_code_is_not_enough_for_the_owner(
+    clinic, client_for, mailoutbox, django_capture_on_commit_callbacks
+):
+    owner = client_for(clinic.form.published_by, clinic.org)
+    assert owner.get(URL).json()["code"] == "mfa_required"
+    _enter_email_code(owner, mailoutbox, django_capture_on_commit_callbacks)
+    assert owner.get(URL).json()["code"] == "mfa_required"
+
+
+def test_a_new_clinic_starts_with_standard_consent_wording(new_org, client_for):
+    org, user = new_org()
+    run_industry(org)
+    place, owner = branch(org), client_for(user, org, mfa=True)
+    forms = [owner.get("/api/v1/consent-forms/").json()["results"] for _ in range(2)]
+    assert forms[0] == forms[1] and [f["version"] for f in forms[0]] == [1]
+    assert org.name in forms[0][0]["body"]
+    body = {
+        "full_name": "First Patient",
+        "sex": "male",
+        "birth_year": 1980,
+        "branch": str(place.id),
+        "consent": {"form": forms[0][0]["id"], "granted": True, "method": "verbal"},
+    }
+    assert owner.post(URL, body, format="json").status_code == 201
 
 
 @pytest.mark.security

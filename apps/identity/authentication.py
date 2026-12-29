@@ -9,6 +9,7 @@ from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.request import Request
 
 from .models import AuthSession, User
+from .services.email_code import is_fresh
 from .tokens import ExpiredAccessToken, InvalidAccessToken, decode_access_token
 
 
@@ -19,6 +20,9 @@ class AuthInfo:
     session_id: UUID
     amr: tuple[str, ...]
     auth_time: datetime
+    # Entered a code sent by email on this browser in the last 30 days. Weaker than
+    # ``mfa_satisfied``: each caller decides whether it is enough.
+    email_code: bool = False
 
     @property
     def mfa_satisfied(self) -> bool:
@@ -65,7 +69,10 @@ class AccessTokenAuthentication(BaseAuthentication):
         if not session.user.is_active:
             raise AuthenticationFailed(_("This account is disabled."), code="account_disabled")
         return session.user, AuthInfo(
-            session_id=session.id, amr=tuple(session.amr), auth_time=session.auth_time
+            session_id=session.id,
+            amr=tuple(session.amr),
+            auth_time=session.auth_time,
+            email_code=is_fresh(session.email_code_at),
         )
 
     def authenticate_header(self, request: Request) -> str:

@@ -361,6 +361,7 @@ class InvitationViewSet(
         "bulk_csv": "access.invitation.manage",
         "resend": "access.invitation.manage",
         "revoke": "access.invitation.manage",
+        "temporary_password": "access.invitation.manage",
     }
 
     def get_queryset(self) -> QuerySet[Invitation]:
@@ -431,6 +432,19 @@ class InvitationViewSet(
         return Response(
             s.InvitationSerializer(invitations.resend_invitation(self.ctx, self.get_object())).data
         )
+
+    @extend_schema(request=None, responses={201: s.TemporaryPasswordSerializer})
+    @action(detail=True, methods=["post"], url_path="temporary-password")
+    def temporary_password(self, request: Request, pk: str) -> Response:
+        """A password to pass on to someone who can't get the email. Shown only here; they
+        sign in with it and choose their own."""
+        password, expires_at = invitations.create_temporary_password(self.ctx, self.get_object())
+        body = {"password": password, "expires_at": expires_at}
+        response = Response(
+            s.TemporaryPasswordSerializer(body).data, status=status.HTTP_201_CREATED
+        )
+        response["Cache-Control"] = "no-store"
+        return response
 
     @extend_schema(request=None, responses={200: s.InvitationSerializer})
     @action(detail=True, methods=["post"])

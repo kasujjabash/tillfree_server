@@ -33,20 +33,18 @@ TRANSITIONS: dict[str, tuple[tuple[str, ...], str]] = {
 def list_appointments(
     ctx: AccessContext,
     *,
-    start: datetime,
-    end: datetime,
+    start: datetime | None,
+    end: datetime | None,
     filters: dict[str, Any] | None = None,
 ) -> QuerySet[Appointment]:
-    """Appointments overlapping the period. The reason is not loaded for lists."""
-    return (
-        visible_appointments(ctx)
-        .filter(starts_at__lt=end, ends_at__gt=start, **(filters or {}))
-        .select_related("patient", "staff__user")
-        .only(
-            *("id", "organisation_id", "branch_id", "kind", "status", "starts_at", "ends_at"),
-            *("patient__id", "patient__number", "patient__full_name"),
-            *("staff__id", "staff__user__id", "staff__user__full_name"),
-        )
+    """Appointments overlapping the period, if any. The reason is not loaded for lists."""
+    rows = visible_appointments(ctx).filter(**(filters or {}))
+    if start and end:
+        rows = rows.filter(starts_at__lt=end, ends_at__gt=start)
+    return rows.select_related("patient", "staff__user").only(
+        *("id", "organisation_id", "branch_id", "kind", "status", "starts_at", "ends_at"),
+        *("patient__id", "patient__number", "patient__full_name"),
+        *("staff__id", "staff__user__id", "staff__user__full_name"),
     )
 
 

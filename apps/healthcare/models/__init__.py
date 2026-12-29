@@ -1,5 +1,13 @@
 from .appointments import Appointment
-from .patients import CareAssignment, Consent, ConsentForm, Patient, PatientAccessLog
+from .patients import (
+    CareAssignment,
+    Consent,
+    ConsentForm,
+    Patient,
+    PatientAccessLog,
+    PatientDocument,
+    PatientDraft,
+)
 
 __all__ = [
     "Appointment",
@@ -8,4 +16,6 @@ __all__ = [
     "ConsentForm",
     "Patient",
     "PatientAccessLog",
+    "PatientDocument",
+    "PatientDraft",
 ]

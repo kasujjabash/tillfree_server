@@ -22,7 +22,7 @@ _CODE = re.compile(r"^[a-z][a-z_]*\.[a-z][a-z_]*\.[a-z][a-z_]*$")
 class Sensitivity(StrEnum):
     STANDARD = "standard"
     SENSITIVE = "sensitive"  # payroll, costs, exports, security settings, audit log
-    CLINICAL = "clinical"  # patient data: never in Owner/Administrator templates; needs MFA
+    CLINICAL = "clinical"  # patient data: needs MFA; Owners hold only what says `owner`
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,8 @@ class PermissionDef:
     sensitivity: Sensitivity = Sensitivity.STANDARD
     # Optional industry module (common.industries.ModuleDef.code) that must be switched on.
     feature: str | None = None
+    # A clinical permission the Owner holds without a clinical role (view only).
+    owner: bool = False
 
     def __post_init__(self) -> None:
         if not _CODE.match(self.code):

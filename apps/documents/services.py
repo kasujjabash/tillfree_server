@@ -47,8 +47,15 @@ def storage_used_bytes() -> int:
     return int(total or 0)
 
 
+def _general_files() -> QuerySet[FileObject]:
+    """Clinical files never appear here: they open only through the patient."""
+    return FileObject.objects.select_related("uploaded_by").exclude(
+        classification=FileObject.Classification.CLINICAL
+    )
+
+
 def list_files(*, include_sensitive: bool) -> QuerySet[FileObject]:
-    files = FileObject.objects.select_related("uploaded_by").order_by("-created_at")
+    files = _general_files().order_by("-created_at")
     return (
         files
         if include_sensitive
@@ -57,7 +64,12 @@ def list_files(*, include_sensitive: bool) -> QuerySet[FileObject]:
 
 
 def get_file(file_id: UUID | str) -> FileObject | None:
-    return FileObject.objects.select_related("uploaded_by").filter(pk=file_id).first()
+    return _general_files().filter(pk=file_id).first()
+
+
+def check_file_size(size_bytes: int, *, field: str = "file") -> None:
+    if not 0 < size_bytes <= settings.FILES_MAX_BYTES:
+        raise BusinessRuleViolation(_("The file is too large."), code="file_too_large", field=field)
 
 
 @transaction.atomic
@@ -77,10 +89,7 @@ def start_upload(
             code="file_type_not_allowed",
             field="content_type",
         )
-    if not 0 < size_bytes <= settings.FILES_MAX_BYTES:
-        raise BusinessRuleViolation(
-            _("The file is too large."), code="file_too_large", field="size_bytes"
-        )
+    check_file_size(size_bytes, field="size_bytes")
     file = FileObject(
         original_name=name[:255],
         declared_content_type=content_type,
@@ -288,3 +297,32 @@ def store_generated_file(
     storage().put(file.storage_key, data, content_type)
     file.save()
     return file
+
+
+def store_clinical_file(*, user: User, name: str, data: bytes, purpose: str) -> FileObject:
+    """A file about a patient, sent through the API so that it is checked before anyone
+    can link to it: real type from the first bytes, then the malware scan."""
+    check_file_size(len(data))
+    detected = sniff(data[:SNIFF_BYTES])
+    if detected is None or detected not in settings.FILES_ALLOWED_TYPES:
+        raise BusinessRuleViolation(
+            _("Choose a PDF, JPEG, PNG or WebP file."), code="file_type_not_allowed", field="file"
+        )
+    result = scanner().scan([data])
+    if not result.clean:
+        logger.warning("file_malware_detected", signature=result.signature)
+        raise BusinessRuleViolation(
+            _("This file is not safe to keep."), code="malware_detected", field="file"
+        )
+    return store_generated_file(
+        user=user,
+        name=name,
+        content_type=detected,
+        data=data,
+        purpose=purpose,
+        classification=FileObject.Classification.CLINICAL,
+    )
+
+
+def read_file(file: FileObject) -> Iterator[bytes]:
+    return storage().stream(file.storage_key)

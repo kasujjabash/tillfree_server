@@ -8,13 +8,14 @@ from .entitlements import (
     PlanLimitReached,
     ensure_within_limit,
 )
-from .services import entitlements_for, start_trial
+from .services import choose_modules, entitlements_for, start_trial
 
 __all__ = [
     "LIMITS",
     "PLATFORM_MODULES",
     "Entitlements",
     "PlanLimitReached",
+    "choose_modules",
     "chosen",
     "ensure_within_limit",
     "entitlements_for",

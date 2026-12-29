@@ -216,6 +216,11 @@ class InvitationSerializer(serializers.ModelSerializer[Invitation]):
         return obj.invited_by.get_full_name() if obj.invited_by else ""
 
 
+class TemporaryPasswordSerializer(serializers.Serializer[Any]):
+    password = serializers.CharField()
+    expires_at = serializers.DateTimeField()
+
+
 class InvitationCreateSerializer(RoleSpecSerializer):
     email = serializers.EmailField(max_length=254)
     full_name = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")

@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import cache
+from pathlib import Path
 from typing import Any, ClassVar, Protocol
 
 from django.conf import settings
@@ -124,7 +125,7 @@ class S3ObjectStorage:
         self.client.delete_object(Bucket=self.bucket, Key=key)
 
     def put(self, key: str, data: bytes, content_type: str) -> None:
-        """Server-generated files only (exports); user uploads never pass through the API."""
+        """Server-generated files only (exports); larger uploads never pass through the API."""
         self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
 
 
@@ -163,6 +164,30 @@ class InMemoryObjectStorage:
 
     def delete(self, key: str) -> None:
         self.objects.pop(key, None)
+
+
+class LocalObjectStorage(InMemoryObjectStorage):
+    """Development without object storage: files in a folder, so they outlive a restart."""
+
+    def _path(self, key: str) -> Path:
+        return Path(settings.LOCAL_FILES_DIR) / key
+
+    def put(self, key: str, data: bytes, content_type: str) -> None:
+        path = self._path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def head(self, key: str) -> ObjectInfo | None:
+        path = self._path(key)
+        return ObjectInfo(size=path.stat().st_size, content_type="") if path.exists() else None
+
+    def stream(self, key: str, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        with self._path(key).open("rb") as file:
+            while chunk := file.read(chunk_size):
+                yield chunk
+
+    def delete(self, key: str) -> None:
+        self._path(key).unlink(missing_ok=True)
 
 
 @cache

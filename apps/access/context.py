@@ -39,6 +39,7 @@ def build_access_context(
             grants=selectors.grants_for(membership),
             entitlements=entitlements_for(organisation),
             amr=amr,
+            email_code=auth.email_code if auth else False,
             session_id=session_id,
             require_mfa=settings.require_mfa,
             ip_address=ip_address,

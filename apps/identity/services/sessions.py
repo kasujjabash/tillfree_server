@@ -13,7 +13,7 @@ from django.utils.translation import gettext_lazy as _
 from apps.audit.public import record
 from common.exceptions import DomainError
 
-from ..models import AuthSession, RefreshToken, User
+from ..models import AuthSession, OneTimeToken, RefreshToken, User
 from ..tokens import hash_token, issue_access_token, new_opaque_token
 
 
@@ -176,6 +176,7 @@ def revoke_all_sessions(
     if except_session_id is not None:
         sessions = sessions.exclude(pk=except_session_id)
     count = sessions.update(revoked_at=timezone.now(), revoked_reason=reason)
+    forget_devices(user)
     if count:
         record(
             "auth.session.revoked_all",
@@ -186,6 +187,11 @@ def revoke_all_sessions(
             ip_address=ip_address,
         )
     return count
+
+
+def forget_devices(user: User) -> None:
+    """Ask for a new email code on every device at the next sign-in."""
+    OneTimeToken.objects.filter(user=user, purpose=OneTimeToken.Purpose.DEVICE_TRUST).delete()
 
 
 def get_user_session(user: User, session_id: UUID | str) -> AuthSession | None:
@@ -199,6 +205,8 @@ def end_session(user: User, session_id: UUID | str, *, reason: str, ip_address: 
     if session is None:
         return False
     revoke_session(session, reason=reason, actor_id=user.id, ip_address=ip_address)
+    if reason != "logout":
+        forget_devices(user)
     return True
 
 

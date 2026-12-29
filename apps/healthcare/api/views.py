@@ -8,23 +8,45 @@ the request body: names, phones and NINs must not appear in URLs.
 from typing import Any, ClassVar
 
 from django.db.models import QuerySet
+from django.http import HttpResponse
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from apps.access.public import AnyBranch, TenantAPIMixin, authorize
+from apps.access.public import (
+    AnyBranch,
+    TenantAPIMixin,
+    TenantAPIView,
+    authorize,
+    holds,
+    permitted_branch_ids,
+)
+from apps.documents.public import check_file_size, storage_used_bytes
+from apps.subscriptions.public import ensure_within_limit
 from common.api.pagination import DefaultCursorPagination, SmallListPagination
 from common.exceptions import NotFoundError
 
 from .. import permissions as perms
 from ..models import Appointment, ConsentForm, Patient, PatientAccessLog
 from ..policy import visible_appointments, visible_patients
-from ..services import access_log, appointments, care, consent, patients
+from ..services import (
+    access_log,
+    activity,
+    appointments,
+    care,
+    consent,
+    directory,
+    paperwork,
+    patients,
+)
 from .base import UUID_LOOKUP, PatientDataMixin, branch_id_of
 from .serializers import (
     AccessLogSerializer,
+    ActivitySerializer,
     AppointmentBookingSerializer,
     AppointmentListSerializer,
     AppointmentQuerySerializer,
@@ -35,6 +57,13 @@ from .serializers import (
     ConsentFormSerializer,
     ConsentInputSerializer,
     ConsentSerializer,
+    DocumentSerializer,
+    DocumentUploadSerializer,
+    DraftSerializer,
+    PatientCountsSerializer,
+    PatientExportSerializer,
+    PatientFileSerializer,
+    PatientFilterSerializer,
     PatientListSerializer,
     PatientRegistrationSerializer,
     PatientSearchSerializer,
@@ -53,8 +82,8 @@ def _valid(serializer: Any) -> dict[str, Any]:
 class ConsentFormViewSet(
     TenantAPIMixin, mixins.ListModelMixin, viewsets.GenericViewSet[ConsentForm]
 ):
-    """The organisation's consent wording, newest version first. Publishing never changes an
-    earlier version."""
+    """The organisation's consent wording, newest version first. It starts with standard
+    wording; publishing adds a version and never changes an earlier one."""
 
     queryset = ConsentForm.objects.none()  # schema introspection
     serializer_class = ConsentFormSerializer
@@ -66,6 +95,7 @@ class ConsentFormViewSet(
     }
 
     def get_queryset(self) -> QuerySet[ConsentForm]:
+        consent.ensure_form(self.ctx)
         return consent.list_forms()
 
     @extend_schema(request=ConsentFormSerializer, responses={201: ConsentFormSerializer})
@@ -74,14 +104,29 @@ class ConsentFormViewSet(
         return Response(ConsentFormSerializer(form).data, status=status.HTTP_201_CREATED)
 
 
+class PatientPagination(SmallListPagination):
+    """Numbered pages with a total, as the directory shows them."""
+
+    page_size = 25
+    max_page_size = 100
+
+
 class PatientViewSet(PatientDataMixin, viewsets.GenericViewSet[Patient]):
     queryset = Patient.objects.none()  # schema introspection
     filter_backends = ()
     serializer_class = PatientSerializer
-    pagination_class = DefaultCursorPagination
+    pagination_class = PatientPagination
+    parser_classes = (JSONParser, MultiPartParser)
     required_permissions: ClassVar[dict[str, Any]] = {
         "list": AnyBranch(perms.PATIENT_VIEW),
         "search": AnyBranch(perms.PATIENT_VIEW),
+        "counts": AnyBranch(perms.PATIENT_VIEW),
+        "export": AnyBranch(perms.PATIENT_EXPORT),
+        "activity": AnyBranch(perms.PATIENT_VIEW),
+        "documents": AnyBranch(perms.PATIENT_VIEW),
+        "add_document": AnyBranch(perms.PATIENT_UPDATE),
+        "open_document": AnyBranch(perms.PATIENT_VIEW),
+        "remove_document": AnyBranch(perms.PATIENT_UPDATE),
         "retrieve": AnyBranch(perms.PATIENT_VIEW),
         "create": AnyBranch(perms.PATIENT_REGISTER),
         "partial_update": AnyBranch(perms.PATIENT_UPDATE),
@@ -117,25 +162,66 @@ class PatientViewSet(PatientDataMixin, viewsets.GenericViewSet[Patient]):
         access_log.log_access(self.ctx, [p.id for p in page], resource="patient", action=LIST)
         return self.get_paginated_response(PatientListSerializer(page, many=True).data)
 
+    def _filtered(self, queryset: QuerySet[Patient]) -> QuerySet[Patient]:
+        filters = _valid(PatientFilterSerializer(data=self.request.query_params))
+        return directory.filter_directory(self.ctx, queryset, **filters)
+
+    def _record(self, patient: Patient) -> dict[str, Any]:
+        """The record as this member may see it."""
+        clinical = holds(self.ctx, perms.CLINICAL_INFO_VIEW, branch_id=patient.branch_id)
+        return dict(PatientSerializer(patient, context={"clinical": clinical}).data)
+
     # -------------------------------------------------------------- patients
-    @extend_schema(responses=PatientListSerializer(many=True))
+    @extend_schema(parameters=[PatientFilterSerializer], responses=PatientListSerializer(many=True))
     def list(self, request: Request) -> Response:
         """Patients you may see, most recently registered first."""
-        return self._patient_page(patients.list_patients(self.ctx))
+        return self._patient_page(self._filtered(patients.list_patients(self.ctx)))
 
-    @extend_schema(request=PatientSearchSerializer, responses=PatientListSerializer(many=True))
+    @extend_schema(parameters=[OpenApiParameter("branch", str)], responses=PatientCountsSerializer)
+    @action(detail=False, methods=["get"])
+    def counts(self, request: Request) -> Response:
+        """How many patients each directory tab holds."""
+        filters = _valid(PatientFilterSerializer(data=request.query_params))
+        visible = self.get_queryset()
+        if branch := filters.get("branch"):
+            visible = visible.filter(branch_id=branch)
+        return Response(PatientCountsSerializer(directory.counts(visible)).data)
+
+    @extend_schema(
+        parameters=[PatientFilterSerializer],
+        request=PatientExportSerializer,
+        responses=PatientFileSerializer,
+    )
+    @action(detail=False, methods=["post"])
+    def export(self, request: Request) -> Response:
+        """The directory as CSV text. Every patient in it gets an access log entry."""
+        chosen = _valid(PatientExportSerializer(data=request.data)).get("ids")
+        rows = self._filtered(patients.list_patients(self.ctx))
+        allowed = permitted_branch_ids(self.ctx, perms.PATIENT_EXPORT)
+        if allowed is not None:
+            rows = rows.filter(branch_id__in=allowed)
+        if chosen is not None:
+            rows = rows.filter(pk__in=chosen)
+        name, content = directory.export(self.ctx, rows)
+        return Response({"name": name, "content": content})
+
+    @extend_schema(
+        parameters=[PatientFilterSerializer],
+        request=PatientSearchSerializer,
+        responses=PatientListSerializer(many=True),
+    )
     @action(detail=False, methods=["post"])
     def search(self, request: Request) -> Response:
         """Find patients by part of their name, or by exact patient number, phone or NIN.
         For the next page, send the same body to the ``next`` address."""
         terms = _valid(PatientSearchSerializer(data=request.data))
-        return self._patient_page(patients.search_patients(self.ctx, **terms))
+        return self._patient_page(self._filtered(patients.search_patients(self.ctx, **terms)))
 
     @extend_schema(responses=PatientSerializer)
     def retrieve(self, request: Request, pk: str) -> Response:
         patient = self._patient()
         self._log(patient, "patient", VIEW)
-        return Response(PatientSerializer(patient).data)
+        return Response(self._record(patient))
 
     @extend_schema(request=PatientRegistrationSerializer, responses={201: PatientSerializer})
     def create(self, request: Request) -> Response:
@@ -151,7 +237,7 @@ class PatientViewSet(PatientDataMixin, viewsets.GenericViewSet[Patient]):
         )
         self._log(patient, "patient", UPDATE if created else VIEW)
         return Response(
-            PatientSerializer(patient).data,
+            self._record(patient),
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
@@ -162,11 +248,77 @@ class PatientViewSet(PatientDataMixin, viewsets.GenericViewSet[Patient]):
         authorize(self.ctx, perms.PATIENT_UPDATE, branch_id=branch_id_of(data, patient.branch_id))
         patient = patients.update_patient(self.ctx, patient, data)
         self._log(patient, "patient", UPDATE)
-        return Response(PatientSerializer(patient).data)
+        return Response(self._record(patient))
+
+    @extend_schema(responses=ActivitySerializer(many=True))
+    @action(detail=True, methods=["get"], pagination_class=None)
+    def activity(self, request: Request, pk: str) -> Response:
+        """The latest events, newest first, without clinical content."""
+        patient = self._patient()
+        entries = activity.activity(self.ctx, patient)
+        self._log(patient, "activity", VIEW)
+        return Response(ActivitySerializer(entries, many=True).data)
+
+    # -------------------------------------------------------------- documents
+    @extend_schema(responses=DocumentSerializer(many=True))
+    @action(detail=True, methods=["get"], pagination_class=None)
+    def documents(self, request: Request, pk: str) -> Response:
+        """Names only; ``can_open`` says whether you may read one."""
+        patient = self._patient()
+        rows = paperwork.list_documents(patient)
+        self._log(patient, "documents", VIEW)
+        return Response(DocumentSerializer(rows, many=True, context={"ctx": self.ctx}).data)
+
+    @extend_schema(
+        request={"multipart/form-data": DocumentUploadSerializer},
+        responses={201: DocumentSerializer},
+    )
+    @documents.mapping.post
+    def add_document(self, request: Request, pk: str) -> Response:
+        """A PDF, JPEG, PNG or WebP of at most 10 MB, checked before it is kept."""
+        patient = self._patient(perms.PATIENT_UPDATE)
+        upload = _valid(DocumentUploadSerializer(data=request.data))["file"]
+        check_file_size(upload.size)
+        ensure_within_limit(
+            self.ctx.entitlements,
+            "storage_bytes",
+            current=storage_used_bytes(),
+            adding=upload.size,
+        )
+        document = paperwork.add_document(self.ctx, patient, name=upload.name, data=upload.read())
+        self._log(patient, "documents", UPDATE)
+        return Response(
+            DocumentSerializer(document, context={"ctx": self.ctx}).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @extend_schema(responses={(200, "application/octet-stream"): OpenApiTypes.BINARY})
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path=rf"documents/(?P<document_id>{UUID_LOOKUP})",
+    )
+    def open_document(self, request: Request, pk: str, document_id: str) -> Any:
+        patient = self._patient()
+        document = paperwork.get_document(patient, document_id)
+        chunks = paperwork.open_document(self.ctx, document)
+        self._log(patient, "document", VIEW)
+        response = HttpResponse(b"".join(chunks), content_type=document.file.content_type)
+        response["Content-Disposition"] = "attachment"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @extend_schema(responses={204: None})
+    @open_document.mapping.delete
+    def remove_document(self, request: Request, pk: str, document_id: str) -> Response:
+        patient = self._patient(perms.PATIENT_UPDATE)
+        paperwork.remove_document(self.ctx, paperwork.get_document(patient, document_id))
+        self._log(patient, "documents", UPDATE)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     # -------------------------------------------------------------- consent
     @extend_schema(responses=ConsentSerializer(many=True))
-    @action(detail=True, methods=["get"])
+    @action(detail=True, methods=["get"], pagination_class=DefaultCursorPagination)
     def consents(self, request: Request, pk: str) -> Response:
         """Every consent decision, newest first."""
         patient = self._patient()
@@ -204,7 +356,12 @@ class PatientViewSet(PatientDataMixin, viewsets.GenericViewSet[Patient]):
 
     # -------------------------------------------------------------- care team
     @extend_schema(responses=CareAssignmentSerializer(many=True))
-    @action(detail=True, methods=["get"], url_path="care-team")
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="care-team",
+        pagination_class=DefaultCursorPagination,
+    )
     def care_team(self, request: Request, pk: str) -> Response:
         """Staff currently assigned to the patient."""
         patient = self._patient()
@@ -238,7 +395,12 @@ class PatientViewSet(PatientDataMixin, viewsets.GenericViewSet[Patient]):
         parameters=[OpenApiParameter("action", str, enum=PatientAccessLog.Action.values)],
         responses=AccessLogSerializer(many=True),
     )
-    @action(detail=True, methods=["get"], url_path="access-log")
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="access-log",
+        pagination_class=DefaultCursorPagination,
+    )
     def access_log(self, request: Request, pk: str) -> Response:
         """Who saw or changed this patient's data, newest first."""
         patient = self._patient(perms.ACCESS_LOG_VIEW)
@@ -247,6 +409,37 @@ class PatientViewSet(PatientDataMixin, viewsets.GenericViewSet[Patient]):
         body = AccessLogSerializer(page, many=True).data
         self._log(patient, "access_log", VIEW)
         return self.get_paginated_response(body)
+
+
+class PatientDraftView(TenantAPIView):
+    """Your own unfinished registration, so that you can continue it later."""
+
+    required_permissions: ClassVar[dict[str, Any]] = {
+        method: AnyBranch(perms.PATIENT_REGISTER) for method in ("get", "put", "delete")
+    }
+
+    @extend_schema(responses={200: DraftSerializer, 204: None})
+    def get(self, request: Request) -> Response:
+        """204 when there is none."""
+        draft = paperwork.get_draft(self.ctx)
+        if draft is None:
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        return self._answer(draft)
+
+    @extend_schema(request=DraftSerializer, responses=DraftSerializer)
+    def put(self, request: Request) -> Response:
+        data = _valid(DraftSerializer(data=request.data))["answers"]
+        return self._answer(paperwork.save_draft(self.ctx, data))
+
+    @extend_schema(responses={204: None})
+    def delete(self, request: Request) -> Response:
+        paperwork.delete_draft(self.ctx)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def _answer(self, draft: dict[str, Any]) -> Response:
+        response = Response(DraftSerializer(draft).data)
+        response["Cache-Control"] = "private, no-store"
+        return response
 
 
 class AppointmentPagination(DefaultCursorPagination):
@@ -285,9 +478,10 @@ class AppointmentViewSet(PatientDataMixin, viewsets.GenericViewSet[Appointment])
         parameters=[AppointmentQuerySerializer], responses=AppointmentListSerializer(many=True)
     )
     def list(self, request: Request) -> Response:
-        """Appointments in a period of at most 62 days, earliest first."""
+        """Appointments in a period of at most 62 days, or all of one patient's, earliest
+        first."""
         params = _valid(AppointmentQuerySerializer(data=request.query_params))
-        start, end = params.pop("start"), params.pop("end")
+        start, end = params.pop("start", None), params.pop("end", None)
         filters = {k if k == "status" else f"{k}_id": v for k, v in params.items()}
         page = (
             self.paginate_queryset(

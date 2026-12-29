@@ -20,6 +20,7 @@ class Patient(TenantModel):
     class Sex(models.TextChoices):
         FEMALE = "female", _("Female")
         MALE = "male", _("Male")
+        OTHER = "other", _("Other")
         INTERSEX = "intersex", _("Intersex")
         UNKNOWN = "unknown", _("Unknown")
 
@@ -44,6 +45,8 @@ class Patient(TenantModel):
 
     phone = EncryptedTextField(blank=True, default="")
     phone_index = models.CharField(max_length=64, blank=True, editable=False)
+    email = EncryptedTextField(blank=True, default="")
+    preferred_language = EncryptedTextField(blank=True, default="")
     nin = EncryptedTextField(blank=True, default="")
     nin_index = models.CharField(max_length=64, blank=True, editable=False)
     address = EncryptedTextField(blank=True, default="")
@@ -51,6 +54,7 @@ class Patient(TenantModel):
     next_of_kin_name = EncryptedTextField(blank=True, default="")
     next_of_kin_relationship = EncryptedTextField(blank=True, default="")
     next_of_kin_phone = EncryptedTextField(blank=True, default="")
+    # "Relevant clinical information": allergies, mobility needs and the like.
     allergies = EncryptedTextField(blank=True, default="")
     sensitive_flags = EncryptedListField(blank=True, default=list)
 
@@ -95,8 +99,9 @@ class ConsentForm(TenantModel):
     version = models.PositiveIntegerField()
     title = models.CharField(max_length=200)
     body = models.TextField(max_length=20000)
+    # Empty for the standard wording, which nobody in the organisation wrote.
     published_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+"
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+", null=True, blank=True
     )
 
     class Meta:
@@ -189,6 +194,40 @@ class PatientAccessLog(TenantModel):
         db_table = "healthcare_patientaccesslog"
         indexes: ClassVar[list[models.Index]] = [
             models.Index(fields=["organisation", "patient", "-id"], name="hc_log_patient_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return str(self.id)
+
+
+class PatientDocument(TenantModel):
+    """A letter, result or card kept with a patient. The bytes are in ``apps.documents``."""
+
+    patient = models.ForeignKey(Patient, on_delete=models.PROTECT, related_name="documents")
+    file = models.OneToOneField("documents.FileObject", on_delete=models.PROTECT, related_name="+")
+
+    class Meta:
+        db_table = "healthcare_patientdocument"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(fields=["organisation", "patient", "-id"], name="hc_doc_patient_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return str(self.id)
+
+
+class PatientDraft(TenantModel):
+    """One member's unfinished registration, encrypted, forgotten after a week."""
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    data = EncryptedTextField(blank=True, default="")
+
+    class Meta:
+        db_table = "healthcare_patientdraft"
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["organisation", "user"], name="healthcare_patientdraft_one_each"
+            ),
         ]
 
     def __str__(self) -> str:

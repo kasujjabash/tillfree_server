@@ -2,6 +2,7 @@
 
 from datetime import date
 from typing import Any, ClassVar
+from uuid import UUID
 
 from django.db.models import QuerySet
 from drf_spectacular.utils import OpenApiParameter, extend_schema
@@ -15,13 +16,15 @@ from apps.access.public import (
     TenantAPIMixin,
     TenantAPIView,
     authorize,
+    authorize_anywhere,
     holds,
     permitted_branch_ids,
 )
 from apps.identity.public import User
-from apps.organisations.public import local_date
+from apps.organisations.public import Branch, local_date
+from common.exceptions import PermissionDeniedError
 
-from .. import services
+from .. import overview, services
 from ..models import ReportExport
 
 RANGE_PARAMS = [
@@ -106,6 +109,47 @@ class TopProductsView(ReportMixin, TenantAPIView):
             include_cost=holds(self.ctx, "inventory.cost.view"),
         )
         return Response({"currency": self.ctx.organisation.base_currency, "products": rows})
+
+
+class OverviewQuerySerializer(serializers.Serializer[Any]):
+    branch = serializers.UUIDField(required=False)
+
+
+class OverviewView(TenantAPIView):
+    """Business dashboard. Any member may ask; each block is null without its permission:
+    ``sales`` finance.report.view, ``receivables`` and ``recent_sales`` billing.invoice.view,
+    ``stock`` inventory.stock.view."""
+
+    required_permissions: ClassVar[dict[str, Any]] = {"get": None}
+
+    def _reach(self, code: str, branch: UUID | None) -> overview.Reach:
+        """The branches whose figures the member may see: None for all, empty for none."""
+        try:
+            if branch:
+                authorize(self.ctx, code, branch_id=branch)
+                return {branch}
+            authorize_anywhere(self.ctx, code)
+        except PermissionDeniedError:
+            return set()
+        return permitted_branch_ids(self.ctx, code)
+
+    @extend_schema(parameters=[OverviewQuerySerializer], responses={200: None})
+    def get(self, request: Request) -> Response:
+        query = OverviewQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        branch = query.validated_data.get("branch")
+        place = Branch.objects.filter(pk=branch).first() if branch else None
+        return Response(
+            {
+                "currency": self.ctx.organisation.base_currency,
+                **overview.overview(
+                    today=local_date(place or self.ctx.organisation),
+                    sales=self._reach("finance.report.view", branch),
+                    invoices=self._reach("billing.invoice.view", branch),
+                    stock=self._reach("inventory.stock.view", branch),
+                ),
+            }
+        )
 
 
 class ExportViewSet(

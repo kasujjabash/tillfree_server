@@ -30,7 +30,7 @@ from common.exceptions import BusinessRuleViolation, NotFoundError, PermissionDe
 from common.tenancy.context import tenant_context, user_context
 
 from .. import selectors
-from ..authorization import AccessContext, MFARequired, authorize, authorize_anywhere
+from ..authorization import AccessContext, authorize, authorize_anywhere, second_step_needed
 from ..context import build_access_context
 from ..services.support import record_support_request
 
@@ -91,9 +91,7 @@ class TenantAPIMixin:
             ip_address=client_ip(request),
         )
         if self.ctx.require_mfa and not self.ctx.mfa_satisfied:
-            raise MFARequired(
-                _("This organisation requires two-step verification. Turn it on and sign in again.")
-            )
+            raise second_step_needed(self.ctx)
         if self.ctx.is_support:
             if request.method not in SAFE_METHODS:
                 raise PermissionDeniedError(

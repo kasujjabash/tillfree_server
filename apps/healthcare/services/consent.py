@@ -11,6 +11,29 @@ from common.exceptions import BusinessRuleViolation, ConflictError
 
 from ..models import Consent, ConsentForm, Patient
 
+STANDARD_TITLE = _("Keeping your health information")
+STANDARD_BODY = _(
+    "%(organisation)s keeps information about you so that we can care for you: your name, "
+    "contacts, next of kin, visits and what you tell us about your health.\n\n"
+    "Only our staff who need it for their work may see it, and we record who opens it.\n\n"
+    "We do not share it with anyone else unless you agree or the law requires it.\n\n"
+    "You may ask to see your information, have mistakes corrected, or change your mind at "
+    "any time. Speak to any member of our staff."
+)
+
+
+def ensure_form(ctx: AccessContext) -> None:
+    """Give an organisation without its own wording the standard one, so that nobody has to
+    write a form before the first patient."""
+    if ctx.is_support or ConsentForm.objects.exists():
+        return
+    body = str(STANDARD_BODY) % {"organisation": ctx.organisation.name}
+    try:
+        with transaction.atomic():
+            ConsentForm.objects.create(version=1, title=str(STANDARD_TITLE), body=body)
+    except IntegrityError:
+        pass  # someone else opened the page at the same moment
+
 
 def list_forms() -> QuerySet[ConsentForm]:
     """Newest first: the first one is the current wording."""

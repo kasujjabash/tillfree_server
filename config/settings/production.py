@@ -26,7 +26,7 @@ if FILE_SCANNER.endswith("NoScanner") and not env_bool("FILES_ALLOW_UNSCANNED", 
         "Uploaded files must be malware-scanned in production. Configure FILE_SCANNER "
         "(e.g. ClamdScanner) or explicitly accept the risk with FILES_ALLOW_UNSCANNED=true."
     )
-if STORAGE_BACKEND.endswith("InMemoryObjectStorage"):
+if STORAGE_BACKEND.endswith(("InMemoryObjectStorage", "LocalObjectStorage")):
     raise ImproperlyConfigured("STORAGE_BACKEND must be persistent object storage in production.")
 
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "")

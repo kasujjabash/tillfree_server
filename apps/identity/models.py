@@ -157,6 +157,8 @@ class AuthSession(UUIDPrimaryKeyModel, TimeStampedModel):
     # Authentication methods used: "pwd", "otp" (RFC 8176 values).
     amr = ArrayField(models.CharField(max_length=10), default=list)
     auth_time = models.DateTimeField()
+    # When a code sent by email was last entered (services/email_code.py).
+    email_code_at = models.DateTimeField(null=True, blank=True)
     last_used_at = models.DateTimeField()
     expires_at = models.DateTimeField(help_text="Sliding expiry, extended on each refresh.")
     absolute_expires_at = models.DateTimeField(help_text="Hard limit; re-login required.")
@@ -211,6 +213,8 @@ class OneTimeToken(UUIDPrimaryKeyModel):
         PASSWORD_RESET = "password_reset", "Password reset"
         MFA_CHALLENGE = "mfa_challenge", "MFA challenge"
         PHONE_VERIFICATION = "phone_verification", "Phone verification"
+        EMAIL_CODE = "email_code", "Email code"
+        DEVICE_TRUST = "device_trust", "Device that has entered an email code"
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="one_time_tokens")
     purpose = models.CharField(max_length=30, choices=Purpose.choices)
@@ -231,6 +235,22 @@ class OneTimeToken(UUIDPrimaryKeyModel):
 
     def is_valid(self, now: datetime | None = None) -> bool:
         return self.used_at is None and (now or timezone.now()) < self.expires_at
+
+
+class FirstAccess(UUIDPrimaryKeyModel, TimeStampedModel):
+    """A temporary password for someone who has no account yet (services/first_access.py)."""
+
+    reference = models.CharField(max_length=64, unique=True)
+    email = models.EmailField(max_length=254, db_index=True)
+    password = models.CharField(max_length=128)  # hashed
+    token = models.TextField()  # encrypted
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        db_table = "identity_firstaccess"
+
+    def __str__(self) -> str:
+        return self.reference
 
 
 class ExternalIdentity(UUIDPrimaryKeyModel, TimeStampedModel):

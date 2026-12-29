@@ -306,7 +306,8 @@ def test_required_mfa_blocks_members_without_it(new_org, add_member, client_for)
         OrganisationSettings.objects.update(require_mfa=True)
     user, _ = add_member(org, "staff@example.com")
     blocked = client_for(user, org).get("/api/v1/branches/")
-    assert blocked.status_code == 403 and blocked.json()["code"] == "mfa_required"
+    assert blocked.status_code == 403 and blocked.json()["code"] == "email_code_required"
+    assert client_for(_owner, org).get("/api/v1/branches/").json()["code"] == "mfa_required"
     assert client_for(user, org, mfa=True).get("/api/v1/branches/").status_code == 200
 
 

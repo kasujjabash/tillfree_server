@@ -13,11 +13,12 @@ from apps.organisations.public import local_date, next_number
 from common.exceptions import BusinessRuleViolation, ConflictError
 from common.tenancy.models import assign_tenant
 
-from ..models import Patient
-from ..permissions import PATIENT_VIEW_ALL
+from ..models import Patient, PatientDraft
+from ..permissions import CLINICAL_INFO_VIEW, PATIENT_VIEW_ALL
 from ..policy import visible_patients
 from .care import assign
 from .consent import record_consent
+from .directory import directory
 
 EDITABLE = (
     "branch",
@@ -27,6 +28,8 @@ EDITABLE = (
     "birth_year",
     "status",
     "phone",
+    "email",
+    "preferred_language",
     "nin",
     "address",
     "directions",
@@ -34,17 +37,6 @@ EDITABLE = (
     "next_of_kin_relationship",
     "next_of_kin_phone",
     "allergies",
-)
-ENCRYPTED = (
-    "phone",
-    "nin",
-    "address",
-    "directions",
-    "next_of_kin_name",
-    "next_of_kin_relationship",
-    "next_of_kin_phone",
-    "allergies",
-    "sensitive_flags",
 )
 PHONE_LABEL = "patient.phone"
 NIN_LABEL = "patient.nin"
@@ -57,8 +49,8 @@ def _normalise_nin(nin: str) -> str:
 
 # ------------------------------------------------------------------ reading
 def list_patients(ctx: AccessContext) -> QuerySet[Patient]:
-    """For lists: encrypted columns are not loaded, let alone decrypted."""
-    return visible_patients(ctx).defer(*ENCRYPTED)
+    """For lists: identity and contacts. Other encrypted columns are not loaded."""
+    return directory(visible_patients(ctx))
 
 
 def search_patients(
@@ -166,6 +158,7 @@ def register_patient(
     patient.full_clean()
     patient.save()
     record_consent(ctx, patient, consent)
+    PatientDraft.objects.filter(user=ctx.user).delete()
     if ctx.membership and not holds(ctx, PATIENT_VIEW_ALL, branch_id=patient.branch_id):
         assign(ctx, patient, staff=ctx.membership)  # or they could not open it again
     record(
@@ -178,10 +171,23 @@ def register_patient(
     return patient, True
 
 
+def _without_overwriting(
+    ctx: AccessContext, patient: Patient, data: dict[str, Any]
+) -> dict[str, Any]:
+    """Someone who may not read the clinical information can only add to it."""
+    if "allergies" not in data or holds(ctx, CLINICAL_INFO_VIEW, branch_id=patient.branch_id):
+        return data
+    added = data["allergies"].strip()
+    data = {k: v for k, v in data.items() if k != "allergies"}
+    if added:
+        data["allergies"] = f"{patient.allergies}\n{added}" if patient.allergies else added
+    return data
+
+
 @transaction.atomic
 def update_patient(ctx: AccessContext, patient: Patient, data: dict[str, Any]) -> Patient:
     patient = Patient.objects.select_for_update().get(pk=patient.pk)
-    changed = _apply(patient, data)
+    changed = _apply(patient, _without_overwriting(ctx, patient, data))
     if not changed:
         return patient
     _check(patient, changed)

@@ -30,6 +30,13 @@ class MFARequired(PermissionDeniedError):
     title = _("Two-step verification is required. Sign in again with your authenticator.")
 
 
+class EmailCodeRequired(MFARequired):
+    """The same check, for someone who may pass it with a code sent by email."""
+
+    default_code = "email_code_required"
+    title = _("Enter the code sent to your email address.")
+
+
 class ModuleNotEnabled(PermissionDeniedError):
     default_code = "module_not_enabled"
     title = _("This module is not enabled for the organisation.")
@@ -51,6 +58,7 @@ class AccessContext:
     grants: tuple[Grant, ...]
     entitlements: Entitlements
     amr: tuple[str, ...] = ()
+    email_code: bool = False  # entered a code sent by email, still remembered
     session_id: UUID | None = None
     require_mfa: bool = False
     ip_address: str | None = None
@@ -67,7 +75,13 @@ class AccessContext:
 
     @property
     def mfa_satisfied(self) -> bool:
-        return "otp" in self.amr
+        return "otp" in self.amr or (self.email_code and self.may_use_email_code)
+
+    @property
+    def may_use_email_code(self) -> bool:
+        """Staff may verify with a code sent by email. Owners control the whole
+        organisation, and support staff reach many: they need an authenticator app."""
+        return self.membership is not None and not self.is_owner and not self.is_support
 
     @property
     def is_owner(self) -> bool:
@@ -76,6 +90,15 @@ class AccessContext:
     @property
     def is_support(self) -> bool:
         return self.support_grant is not None
+
+
+def second_step_needed(ctx: AccessContext) -> MFARequired:
+    """The error to raise when ``ctx.mfa_satisfied`` is needed and missing."""
+    if ctx.may_use_email_code:
+        return EmailCodeRequired(_("Enter the code sent to your email address."))
+    return MFARequired(
+        _("Two-step verification is required. Turn it on and sign in again with your app.")
+    )
 
 
 def all_permissions(ctx: AccessContext) -> frozenset[str]:
@@ -127,7 +150,7 @@ def _precheck(ctx: AccessContext, code: str) -> None:
     if (
         ctx.require_mfa or permission.sensitivity == Sensitivity.CLINICAL
     ) and not ctx.mfa_satisfied:
-        raise MFARequired(_("Two-step verification is required for this action."))
+        raise second_step_needed(ctx)
     if not _is_switched_on(ctx, permission):
         raise ModuleNotEnabled(_("This module is not enabled for the organisation."))
 

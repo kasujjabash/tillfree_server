@@ -11,6 +11,7 @@ from django.http import HttpRequest
 from rest_framework import status as http_status
 from rest_framework.response import Response
 
+from ..services.email_code import CODE_LIFETIME, DeviceTrust
 from ..services.sessions import IssuedTokens
 
 
@@ -44,6 +45,19 @@ def token_response(
             httponly=True,
             samesite="Strict",
         )
+    return response
+
+
+def set_device_cookie(response: Response, device: DeviceTrust) -> Response:
+    response.set_cookie(
+        device.cookie_name,
+        device.token,
+        max_age=int(CODE_LIFETIME.total_seconds()),
+        path=settings.REFRESH_COOKIE_PATH,
+        secure=settings.REFRESH_COOKIE_SECURE,
+        httponly=True,
+        samesite="Strict",
+    )
     return response
 
 

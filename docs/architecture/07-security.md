@@ -35,7 +35,7 @@ Malware scanning (e.g. ClamAV in a worker container) is an open decision on cost
 ## 4. Healthcare data (designed now, built in Phase 5)
 
 - Clinical data lives only in `industries/healthcare` tables, every one classified `clinical`.
-- Clinical permissions are never implied by Owner/Admin roles; clinical roles are assigned explicitly, audited, and require MFA.
+- Clinical permissions are never implied by the Administrator role; Owners may see and register patients and book appointments, but not see sensitive flags (decided 2026-12-29); clinical roles are assigned explicitly, audited, and require MFA.
 - Object-level policy: access tied to care relationship (care team, assignment, or encounter) rather than "any clinician in the organisation". Emergency (break-glass) access with mandatory reason and after-the-fact review.
 - All clinical reads and writes audited.
 - Consent and legal basis recorded per patient and purpose. Data minimisation in notifications (SMS says "You have an appointment tomorrow", never the clinical reason). Clinical data excluded from analytics unless de-identified.
@@ -69,8 +69,10 @@ Malware scanning (e.g. ClamAV in a worker container) is an open decision on cost
 
 ## 4d. Decisions made while implementing healthcare
 
-- **Who sees a patient:** `healthcare.patient.view` covers only patients on your care team list or booked with you (until a day after the appointment ends); `view_all` covers a branch. Anyone else gets 404. Owners, Administrators and platform support hold neither. All of these permissions need two-step verification.
+- **Who sees a patient:** `healthcare.patient.view` covers only patients on your care team list or booked with you (until a day after the appointment ends); `view_all` covers a branch. Anyone else gets 404. Owners hold both (decided 2026-12-29); Administrators and platform support hold neither. All of these permissions need two-step verification: the app for Owners, the app or a code by email for staff.
 - **Encryption** is per organisation ([ADR-0008](adr/0008-patient-data-encryption.md)). HIV, mental health and reproductive health flags have their own endpoint and permissions and never appear in the patient record.
+- **The directory shows contacts** (decided 2026-12-29): phone, email and next of kin name, never clinical information. Clinical information and documents need `healthcare.clinical_info.view`; Owners and receptionists can add to them but not read them. Patient documents are classed `clinical`, which the general file pages never list or open.
+- **Temporary passwords** (decided 2026-12-29) replace the invitation email for people without a working inbox. Shown once, stored hashed, valid 7 days. Signing in with one only leads to choosing a password; no account exists before that, and the email address stays unverified until a code sent to it is entered.
 - **Every response showing a patient** writes the access log in the same transaction, so nothing is shown unlogged. The database refuses changes to the log.
 - **No patient data in URLs:** search is a `POST` body, and page cursors hold only ids and times. Responses are `Cache-Control: private, no-store`.
 - **Notifications** say when and where, never who or why. Audit events hold field names, never values.

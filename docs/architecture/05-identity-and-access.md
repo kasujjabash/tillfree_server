@@ -35,6 +35,7 @@ Why not plain `djangorestframework-simplejwt` with its blacklist? It works, but 
 ## 4. Multi-factor authentication
 
 - TOTP (authenticator apps) in Phase 2, with hashed one-time recovery codes. WebAuthn/passkeys later.
+- **Codes by email** (decided 2026-12-29): staff who are not owners may pass the second step with a six-digit code sent to their verified address, entered once per browser and remembered for 30 days (forgotten when the password changes; `identity/services/email_code.py`). It proves less than the app, since the mailbox can also reset the password, so Owners, support access and platform staff must use the app (`AccessContext.may_use_email_code`).
 - MFA is **mandatory for platform staff** and can be made mandatory per organisation (setting) or per role (e.g. any role holding `sensitive` or `clinical` permissions).
 - Step-up: sensitive actions (changing roles, exporting data, disabling MFA) require an MFA check within the last N minutes, carried as `amr`/`auth_time` claims.
 
@@ -77,7 +78,7 @@ class BranchViewSet(TenantViewSet):
 A test fails if any tenant view action lacks a declared permission. Permission checks never appear as ad-hoc `if role == ...` in views.
 
 ### Guardrails against privilege escalation
-- **Owner and Administrator templates do not include `clinical` permissions**, and do not include `sensitive` ones beyond what their template lists. Getting clinical access requires an explicit assignment of a clinical role.
+- **Administrators hold no `clinical` permissions.** Owners hold only the ones marked `owner=True` (decided 2026-12-29): see, register and edit patients, see and book appointments, with their authenticator app, everything logged. Not the sensitive flags, care teams or the access log. Both templates do not include `sensitive` ones beyond what their template lists. Any other clinical access requires an explicit assignment of a clinical role.
 - **One exception for Owners** (decided 2026-12-27): an Owner may give the *built-in* clinical roles without holding them, and suspend, remove or change people who hold them. It never applies to themselves, to custom roles or to Administrators. Each grant, also through an accepted invitation, is audited and emailed to all Owners.
 - **Industries and modules** are chosen per organisation (`Organisation.industries`, `Organisation.modules`; catalogue in each app's `industry.py`). `authorize()` refuses a permission whose module is off (`403 module_not_enabled`), and `/me/access/` lists only usable permissions, so the dashboard and the API always agree. Switching a module off deletes nothing.
 - A member can grant only permissions they themselves hold, and can grant roles only at branch scopes they themselves cover.

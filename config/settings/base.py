@@ -264,6 +264,7 @@ AFRICASTALKING_SANDBOX = env_bool("AFRICASTALKING_SANDBOX", True)
 
 # ------------------------------------------------------------------ documents (object storage)
 STORAGE_BACKEND = env_str("STORAGE_BACKEND", "apps.documents.storage.S3ObjectStorage")
+LOCAL_FILES_DIR = BASE_DIR / "media"  # only for LocalObjectStorage
 S3_ENDPOINT_URL = env_str("S3_ENDPOINT_URL", "")  # empty = AWS
 S3_PUBLIC_ENDPOINT_URL = env_str("S3_PUBLIC_ENDPOINT_URL", "")  # address browsers use, if different
 S3_REGION = env_str("S3_REGION", "us-east-1")

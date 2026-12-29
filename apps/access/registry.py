@@ -97,18 +97,19 @@ def template_module(key: str) -> str:
 
 def template_description(key: str) -> str:
     if key == OWNER:
-        return "Full control of the organisation, except clinical records."
+        return "Full control of the organisation. Sees patients, but can't change their records."
     if key == ADMINISTRATOR:
         return "Manages the organisation day to day. No sensitive or clinical data."
     return _templates[key].description
 
 
 def template_permissions(key: str) -> frozenset[str]:
-    """Owner: everything except clinical. Administrator: every standard permission.
+    """Owner: everything, but only the clinical permissions marked ``owner``.
+    Administrator: every standard permission.
     Other templates: exactly what they declare."""
     if key == OWNER:
         return frozenset(
-            c for c, p in _permissions.items() if p.sensitivity != Sensitivity.CLINICAL
+            c for c, p in _permissions.items() if p.sensitivity != Sensitivity.CLINICAL or p.owner
         )
     if key == ADMINISTRATOR:
         return frozenset(

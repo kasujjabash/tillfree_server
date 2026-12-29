@@ -18,9 +18,14 @@ from common.exceptions import NotFoundError
 
 from ..authentication import AuthInfo
 from ..models import User
-from ..services import accounts, authentication, google, mfa, phone, sessions
+from ..services import accounts, authentication, email_code, google, mfa, phone, sessions
 from . import serializers as s
-from .responses import clear_refresh_cookie, refresh_cookie_value, token_response
+from .responses import (
+    clear_refresh_cookie,
+    refresh_cookie_value,
+    set_device_cookie,
+    token_response,
+)
 
 ACCEPTED = _("If the details are valid, we have sent an email with the next step.")
 
@@ -99,11 +104,16 @@ class ResendVerificationView(PublicAuthView):
 
 
 # ------------------------------------------------------------------ sign-in
-def _login_response(result: authentication.LoginResult, *, use_cookie: bool) -> Response:
+def _login_response(
+    request: Request, result: authentication.LoginResult, *, use_cookie: bool
+) -> Response:
     if result.mfa_token:
         return Response({"mfa_required": True, "mfa_token": result.mfa_token})
-    if result.tokens is None:  # pragma: no cover - a sign-in returns one of the two
-        raise RuntimeError("sign-in returned neither tokens nor an MFA challenge")
+    if result.invitation_token:
+        return Response({"invitation_token": result.invitation_token})
+    if result.tokens is None:  # pragma: no cover - a sign-in returns one of these
+        raise RuntimeError("sign-in returned no tokens, MFA challenge or invitation")
+    email_code.recognise_device(result.tokens.session_id, request.COOKIES)
     return token_response(result.tokens, use_cookie=use_cookie)
 
 
@@ -122,7 +132,7 @@ class LoginView(PublicAuthView):
             persistent=v["remember_me"],
             request=request._request,
         )
-        return _login_response(result, use_cookie=v["use_cookie"])
+        return _login_response(request, result, use_cookie=v["use_cookie"])
 
 
 class GoogleView(PublicAuthView):
@@ -142,7 +152,7 @@ class GoogleView(PublicAuthView):
             client=_client(request, v["device_label"]),
             persistent=v["remember_me"],
         )
-        return _login_response(result, use_cookie=v["use_cookie"])
+        return _login_response(request, result, use_cookie=v["use_cookie"])
 
 
 class MFAVerifyView(PublicAuthView):
@@ -314,6 +324,39 @@ class TOTPDisableView(AuthenticatedView):
             ip_address=client_ip(request),
         )
         return Response({"detail": _("Multi-factor authentication disabled.")})
+
+
+class EmailCodeSendView(AuthenticatedView):
+    """Email the signed-in person a code: the second step for staff who are not owners."""
+
+    throttle_scope = "auth_email"
+
+    @extend_schema(request=None, responses={202: s.EmailCodeSentSerializer})
+    def post(self, request: Request) -> Response:
+        user = _user(request)
+        email_code.send_code(user)
+        return Response({"sent_to": user.email}, status=status.HTTP_202_ACCEPTED)
+
+
+class EmailCodeVerifyView(AuthenticatedView):
+    """Enter that code. The session then counts as verified for 30 days."""
+
+    throttle_scope = "auth_mfa"
+
+    @extend_schema(request=s.EmailCodeVerifySerializer, responses={200: s.DetailSerializer})
+    def post(self, request: Request) -> Response:
+        data = s.EmailCodeVerifySerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        device = email_code.verify_code(
+            _user(request),
+            v["code"],
+            session_id=_auth(request).session_id,
+            ip_address=client_ip(request),
+        )
+        response = Response({"detail": _("Code accepted.")})
+        response["Cache-Control"] = "no-store"
+        return set_device_cookie(response, device) if v["use_cookie"] else response
 
 
 class RecoveryCodesView(AuthenticatedView):

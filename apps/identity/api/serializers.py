@@ -126,6 +126,10 @@ class TokenPairSerializer(serializers.Serializer[Any]):
 class LoginResponseSerializer(TokenPairSerializer):
     mfa_required = serializers.BooleanField(required=False)
     mfa_token = serializers.CharField(required=False)
+    invitation_token = serializers.CharField(
+        required=False,
+        help_text="The password was a temporary one: accept the invitation with this.",
+    )
 
 
 class PasswordResetSerializer(serializers.Serializer[Any]):
@@ -145,6 +149,18 @@ class EmailChangeSerializer(serializers.Serializer[Any]):
 
 class CodeSerializer(serializers.Serializer[Any]):
     code = serializers.CharField(max_length=20)
+
+
+class EmailCodeVerifySerializer(CodeSerializer):
+    use_cookie = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text="Remember this browser, so signing in again needs no new code for 30 days.",
+    )
+
+
+class EmailCodeSentSerializer(serializers.Serializer[Any]):
+    sent_to = serializers.EmailField()
 
 
 class MFADisableSerializer(serializers.Serializer[Any]):

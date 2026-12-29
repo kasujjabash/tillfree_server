@@ -4,6 +4,7 @@ from .models import Branch, Department, Organisation, OrganisationSettings
 from .services import (
     active_branch_count,
     complete_onboarding,
+    create_branch,
     create_organisation_record,
     get_branch,
     get_department,
@@ -27,6 +28,7 @@ __all__ = [
     "OrganisationSettings",
     "active_branch_count",
     "complete_onboarding",
+    "create_branch",
     "create_organisation_record",
     "get_branch",
     "get_department",

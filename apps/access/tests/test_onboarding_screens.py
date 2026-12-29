@@ -209,8 +209,9 @@ def test_owner_invites_a_nurse_and_every_owner_is_told(
         _accept(api, mail.outbox[0])
     notices = [m for m in mail.outbox if "Sensitive access" in m.subject]
     assert [m.to for m in notices] == [["owner@example.com"]]
-    # Appointing a nurse does not let the Owner see patients.
-    assert client_for(owner, org, mfa=True).get("/api/v1/patients/").status_code == 403
+    # The Owner sees patients too, but only with two-step verification.
+    assert client_for(owner, org, mfa=True).get("/api/v1/patients/").status_code == 200
+    assert client_for(owner, org).get("/api/v1/patients/").json()["code"] == "mfa_required"
 
 
 def test_owner_manages_clinical_staff_but_never_appoints_themselves(
@@ -243,7 +244,7 @@ def test_clinical_exception_is_for_owners_and_built_in_roles_only(new_org, add_m
     assert admin.post(f"/api/v1/memberships/{nurse.id}/suspend/").status_code == 403
     custom = client_for(owner, org).post(
         "/api/v1/roles/",
-        {"name": "Peek", "permissions": ["healthcare.patient.view"]},
+        {"name": "Peek", "permissions": ["healthcare.sensitive_flag.view"]},
         format="json",
     )
     assert custom.status_code == 403 and custom.json()["code"] == "cannot_grant"

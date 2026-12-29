@@ -66,7 +66,7 @@ JSON only, `snake_case` fields, UUIDs as strings, timestamps ISO 8601 UTC, dates
 |--------|-----------------|
 | 400 | `validation_error`, `business_rule_violation` (e.g. `insufficient_stock` as nested code) |
 | 401 | `not_authenticated`, `token_expired`, `session_revoked` |
-| 403 | `permission_denied`, `module_not_enabled`, `mfa_required`, `branch_not_permitted` |
+| 403 | `permission_denied`, `module_not_enabled`, `mfa_required`, `email_code_required`, `branch_not_permitted` |
 | 404 | `not_found` (also for other tenants' resources and non-member organisations) |
 | 409 | `conflict`, `idempotency_key_reused` |
 | 422 | not used (DRF convention is 400) |
@@ -110,6 +110,7 @@ The interactive reference, generated from code, is at `/api/docs/` (Swagger UI) 
 | `POST /auth/logout/`, `/auth/logout-all/` | access token | End this session / every session |
 | `POST /auth/password/forgot/`, `/auth/password/reset/`, `/auth/password/change/` | public / public / access | Password recovery and change |
 | `POST /auth/email/change/`, `/auth/email/confirm/` | access / public | Change sign-in email (confirmed from the new inbox) |
+| `POST /auth/mfa/email/send/`, `verify/` | access | Second step by email for staff who are not owners; `use_cookie` remembers the browser for 30 days |
 | `POST /auth/mfa/totp/setup/`, `confirm/`, `disable/`, `/auth/mfa/recovery-codes/` | access | Manage two-step verification |
 | `GET/PATCH /me/`, `GET /me/sessions/`, `DELETE /me/sessions/{id}/` | access | Profile and signed-in devices |
 | `GET /me/memberships/` | access | Organisations I belong to (pick one, then send its id as `X-Organisation-ID`) |
@@ -119,7 +120,7 @@ The interactive reference, generated from code, is at `/api/docs/` (Swagger UI) 
 | `/branches/`, `/departments/` | tenant | Structure; branch-scoped roles see only their branches |
 | `/memberships/` (+ `suspend/`, `reactivate/`, `leave/`) | tenant | Team management |
 | `/roles/`, `/role-assignments/`, `GET /role-templates/`, `GET /permissions/` | tenant / access | Custom roles and who holds what, where |
-| `/invitations/` (+ `resend/`, `revoke/`), `POST /invitations/preview/`, `accept/`, `accept-new/` | tenant / public / access | Invite by email; invitee joins with or without an existing account |
+| `/invitations/` (+ `resend/`, `revoke/`, `temporary-password/`), `POST /invitations/preview/`, `accept/`, `accept-new/` | tenant / public / access | Invite by email; invitee joins with or without an existing account |
 | `/support-grants/` (+ `approve/`, `deny/`, `revoke/`) | tenant | Organisation decides on platform support access |
 | `GET /audit-events/` | tenant (`audit.event.view`) | The organisation's audit log |
 | `GET /platform/organisations/`, `GET/POST /platform/support-grants/` | platform staff + two-step | Platform operations |
@@ -130,7 +131,7 @@ The interactive reference, generated from code, is at `/api/docs/` (Swagger UI) 
 2. On `401 token_expired`, call `POST /auth/token/refresh/` once and retry. On any other 401, send the user to sign-in.
 3. `GET /me/memberships/` → user picks an organisation → send `X-Organisation-ID` on every tenant call.
 4. `GET /me/access/` → show only what the user may do. The server still checks every request.
-5. `403 mfa_required` → ask the user to set up two-step verification and sign in again.
+5. `403 mfa_required` → ask the user to set up two-step verification and sign in again. `403 email_code_required` → `POST /auth/mfa/email/send/`, ask for the code, `verify/`, then repeat the request; no new sign-in.
 
 
 ## 10. Implemented endpoints (Phase 3)
@@ -168,6 +169,7 @@ All are tenant endpoints (`X-Organisation-ID`); each action declares its permiss
 | `GET /payments/{id}/` | Payment status (poll after a mobile-money request) |
 | `POST /payments/callbacks/mtn-momo/{organisation}/{payment}/` | Provider callback (no auth; only triggers a status check) |
 | `GET/PATCH /billing/settings/`, `GET/PUT /billing/payment-providers/mtn-momo/` | VAT registration and pricing; provider credentials (write-only) |
+| `GET /reports/overview/` (`branch`) | Business dashboard: sales today and by month, money owed, stock, latest sales. A block is null without its permission |
 | `GET /reports/sales/`, `GET /reports/top-products/` | Totals, tax, cost of goods, gross profit, payments by method; by day and branch |
 | `/reports/exports/` | Request a CSV export; download through `/files/{id}/download/` when ready |
 
@@ -175,19 +177,25 @@ Stock shortfalls return `409 insufficient_stock`.
 
 ## 12. Implemented endpoints (Healthcare)
 
-Tenant endpoints, module `healthcare`, two-step verification required (except consent wording).
+Tenant endpoints, module `healthcare`, two-step verification required (except consent wording and the totals).
 
 | Endpoint | Purpose |
 |----------|---------|
-| `GET/POST /consent-forms/` | Consent wording; publishing creates a new version |
-| `GET /patients/`, `POST /patients/search/` | Patients you may see. Search body: `query` (part of a name, or the patient number), `phone`, `nin` |
+| `GET /healthcare/overview/` (`branch`) | Dashboard totals: patients, today's appointments, completed visits. No names |
+| `GET/POST /consent-forms/` | Consent wording, starting with the standard one; publishing creates a new version |
+| `GET /patients/`, `POST /patients/search/` (`status`, `branch`, `sex`, `registered_from`, `registered_to`) | Patients you may see, in numbered pages with a total. Search body: `query` (part of a name, or the patient number), `phone`, `nin` |
+| `GET /patients/counts/` (`branch`) | How many are active, under home care (a home visit is booked) and inactive |
+| `POST /patients/export/` (same filters; body `ids`) | The list as CSV text, at most 5,000. Own permission, logged for every patient in it |
 | `POST /patients/` | Register with `consent`; safe to retry with the same `client_reference` (a repeat answers 200) |
-| `GET/PATCH /patients/{id}/` | The record |
+| `GET/PATCH /patients/{id}/` | The record. `allergies` (relevant clinical information) is null without `healthcare.clinical_info.view`; `has_clinical_info` says something is there, and writing then adds to it |
+| `GET /patients/{id}/activity/` | What happened, newest first, without clinical content |
+| `GET/POST /patients/{id}/documents/`, `GET/DELETE .../documents/{document}/` | Letters and results (multipart, checked before they are kept). Opened by clinical staff and whoever added one |
+| `GET/PUT/DELETE /patient-draft/` | Your own unfinished registration, encrypted, kept 7 days |
 | `GET/POST /patients/{id}/consents/` | Consent history; give again or withdraw |
 | `GET/PUT /patients/{id}/sensitive-flags/` | Separate permissions |
 | `GET/POST /patients/{id}/care-team/`, `POST .../care-team/{assignment}/end/` | Who cares for the patient |
 | `GET /patients/{id}/access-log/` (`?action=view`) | Who saw or changed what |
-| `GET /appointments/?start=&end=` (`branch`, `staff`, `patient`, `status`) | Calendar, at most 62 days |
+| `GET /appointments/?start=&end=` (`branch`, `staff`, `patient`, `status`) | Calendar, at most 62 days; with `patient` alone, all of their appointments |
 | `POST /appointments/`, `GET/PATCH /appointments/{id}/` | Book (idempotent by `client_reference`), move, reassign |
 | `POST /appointments/{id}/confirm/`, `complete/`, `no-show/`, `cancel/` | Status changes |
 

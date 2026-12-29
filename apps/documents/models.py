@@ -23,6 +23,8 @@ class FileObject(TenantModel):
     class Classification(models.TextChoices):
         STANDARD = "standard", _("Standard")
         SENSITIVE = "sensitive", _("Sensitive")
+        # Only the healthcare domain serves these, with its own rules and log.
+        CLINICAL = "clinical", _("Clinical")
 
     storage_key = models.CharField(max_length=300, unique=True, editable=False)
     original_name = models.CharField(max_length=255)

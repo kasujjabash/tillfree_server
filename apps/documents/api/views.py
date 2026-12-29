@@ -56,7 +56,8 @@ class StartUploadSerializer(serializers.Serializer[Any]):
     content_type = serializers.CharField(max_length=100)
     size_bytes = serializers.IntegerField(min_value=1)
     classification = serializers.ChoiceField(
-        choices=FileObject.Classification.choices, default="standard"
+        choices=[c for c in FileObject.Classification.choices if c[0] != "clinical"],
+        default="standard",
     )
     purpose = serializers.CharField(max_length=50, required=False, allow_blank=True, default="")
 
