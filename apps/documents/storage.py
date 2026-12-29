@@ -38,6 +38,7 @@ class ObjectStorage(Protocol):
     def head(self, key: str) -> ObjectInfo | None: ...
     def stream(self, key: str, chunk_size: int = 64 * 1024) -> Iterator[bytes]: ...
     def delete(self, key: str) -> None: ...
+    def put(self, key: str, data: bytes, content_type: str) -> None: ...
 
 
 def _content_disposition(filename: str) -> str:
@@ -121,6 +122,10 @@ class S3ObjectStorage:
 
     def delete(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=key)
+
+    def put(self, key: str, data: bytes, content_type: str) -> None:
+        """Server-generated files only (exports); user uploads never pass through the API."""
+        self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
 
 
 class InMemoryObjectStorage:

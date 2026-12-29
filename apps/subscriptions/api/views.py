@@ -1,5 +1,6 @@
 """Plans (catalogue), the organisation's subscription, and platform billing operations."""
 
+from dataclasses import asdict
 from typing import Any, ClassVar
 from uuid import UUID
 
@@ -13,10 +14,10 @@ from rest_framework.views import APIView
 from apps.access.public import IsPlatformStaff, TenantAPIView, seats_in_use
 from apps.documents.public import storage_used_bytes
 from apps.identity.public import User
-from apps.organisations.public import active_branch_count
+from apps.organisations.public import Organisation, active_branch_count
 from common.api.pagination import SmallListPagination
 
-from .. import services
+from .. import catalogue, services
 from ..entitlements import LIMITS
 from ..models import Interval, Plan, Subscription, SubscriptionInvoice
 
@@ -26,6 +27,53 @@ class PriceSerializer(serializers.Serializer[Any]):
     currency = serializers.CharField()
     amount = serializers.DecimalField(max_digits=19, decimal_places=4, coerce_to_string=True)
     interval = serializers.CharField()
+
+
+class IndustryModuleSerializer(serializers.Serializer[Any]):
+    code = serializers.CharField()
+    name = serializers.CharField()
+    description = serializers.CharField()
+    always_on = serializers.BooleanField(source="required", help_text="Cannot be switched off.")
+    on_by_default = serializers.BooleanField(
+        source="default", help_text="On when the industry is first chosen."
+    )
+    built = serializers.BooleanField(help_text="False: may be chosen, but has no screens yet.")
+
+
+class IndustrySerializer(serializers.Serializer[Any]):
+    key = serializers.CharField()
+    name = serializers.CharField()
+    description = serializers.CharField()
+    available = serializers.BooleanField(help_text="False: planned, cannot be chosen.")
+    modules = IndustryModuleSerializer(many=True)
+
+
+class ChosenModuleSerializer(IndustryModuleSerializer):
+    enabled = serializers.BooleanField()
+
+
+class ChosenIndustrySerializer(IndustrySerializer):
+    modules = ChosenModuleSerializer(many=True)
+
+
+class ChosenModulesSerializer(serializers.Serializer[Any]):
+    industries = ChosenIndustrySerializer(many=True)
+
+
+class ChooseModulesSerializer(serializers.Serializer[Any]):
+    """Send one or both. ``modules`` replaces the whole selection."""
+
+    industries = serializers.ListField(
+        child=serializers.CharField(max_length=50), required=False, max_length=20
+    )
+    modules = serializers.ListField(
+        child=serializers.CharField(max_length=100), required=False, max_length=200
+    )
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if not attrs:
+            raise serializers.ValidationError("Send industries, modules or both.", code="required")
+        return attrs
 
 
 class PlanSerializer(serializers.ModelSerializer[Plan]):
@@ -65,7 +113,7 @@ class ChangePlanSerializer(serializers.Serializer[Any]):
     interval = serializers.ChoiceField(choices=Interval.choices, default=Interval.MONTH)
 
 
-class InvoiceSerializer(serializers.ModelSerializer[SubscriptionInvoice]):
+class SubscriptionInvoiceSerializer(serializers.ModelSerializer[SubscriptionInvoice]):
     amount = serializers.DecimalField(max_digits=19, decimal_places=4, coerce_to_string=True)
 
     class Meta:
@@ -103,6 +151,51 @@ def _usage() -> dict[str, int]:
 
 
 # ------------------------------------------------------------------ views
+class IndustryListView(APIView):
+    """Operating environments and their modules, for the onboarding screens."""
+
+    @extend_schema(responses={200: IndustrySerializer(many=True)})
+    def get(self, request: Request) -> Response:
+        return Response(IndustrySerializer(catalogue.industries(), many=True).data)
+
+
+class OrganisationModulesView(TenantAPIView):
+    """What this organisation runs. It decides the dashboard, and the API refuses modules
+    that are off with ``module_not_enabled``."""
+
+    required_permissions: ClassVar[dict[str, Any]] = {
+        "get": None,
+        "put": "subscriptions.module.manage",
+    }
+
+    def _body(self, organisation: Organisation) -> dict[str, Any]:
+        on = catalogue.active_features(organisation.industries, organisation.modules)
+        items = [
+            {
+                **asdict(industry),
+                "modules": [{**asdict(m), "enabled": m.code in on} for m in industry.modules],
+            }
+            for industry in catalogue.chosen(organisation.industries)
+        ]
+        return dict(ChosenModulesSerializer({"industries": items}).data)
+
+    @extend_schema(responses={200: ChosenModulesSerializer})
+    def get(self, request: Request) -> Response:
+        return Response(self._body(self.ctx.organisation))
+
+    @extend_schema(request=ChooseModulesSerializer, responses={200: ChosenModulesSerializer})
+    def put(self, request: Request) -> Response:
+        data = ChooseModulesSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        organisation = services.choose_modules(
+            self.ctx.organisation,
+            self.ctx.entitlements,
+            **data.validated_data,
+            actor_id=self.ctx.user_id,
+        )
+        return Response(self._body(organisation))
+
+
 class PlanListView(APIView):
     @extend_schema(responses={200: PlanSerializer(many=True)})
     def get(self, request: Request) -> Response:
@@ -182,11 +275,11 @@ class CancelView(TenantAPIView):
 class InvoiceListView(TenantAPIView):
     required_permissions: ClassVar[dict[str, Any]] = {"get": "subscriptions.invoice.view"}
 
-    @extend_schema(responses={200: InvoiceSerializer(many=True)})
+    @extend_schema(responses={200: SubscriptionInvoiceSerializer(many=True)})
     def get(self, request: Request) -> Response:
         paginator = SmallListPagination()
         page = paginator.paginate_queryset(services.list_invoices(), request, view=self)
-        return paginator.get_paginated_response(InvoiceSerializer(page, many=True).data)
+        return paginator.get_paginated_response(SubscriptionInvoiceSerializer(page, many=True).data)
 
 
 class PlatformOverrideView(APIView):
@@ -214,9 +307,9 @@ class PlatformOverrideView(APIView):
 class PlatformInvoicePaidView(APIView):
     permission_classes = (IsPlatformStaff,)
 
-    @extend_schema(request=None, responses={200: InvoiceSerializer})
+    @extend_schema(request=None, responses={200: SubscriptionInvoiceSerializer})
     def post(self, request: Request, organisation_id: UUID, invoice_id: UUID) -> Response:
         invoice = services.mark_invoice_paid(
             organisation_id=organisation_id, invoice_id=invoice_id, actor=request.user
         )
-        return Response(InvoiceSerializer(invoice).data)
+        return Response(SubscriptionInvoiceSerializer(invoice).data)

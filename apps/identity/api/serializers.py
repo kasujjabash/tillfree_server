@@ -4,6 +4,8 @@ from typing import Any
 
 from rest_framework import serializers
 
+from common.validators import validate_e164_phone
+
 from ..models import AuthSession, User
 
 
@@ -11,10 +13,42 @@ def password_field(**kwargs: Any) -> serializers.CharField:
     return serializers.CharField(write_only=True, trim_whitespace=False, max_length=128, **kwargs)
 
 
+def phone_field() -> serializers.CharField:
+    return serializers.CharField(
+        max_length=16,
+        required=False,
+        allow_blank=True,
+        default="",
+        validators=[validate_e164_phone],
+        help_text="International format, e.g. +256712345678.",
+    )
+
+
+def accept_terms_field(**kwargs: Any) -> serializers.BooleanField:
+    return serializers.BooleanField(help_text="Agrees to the Terms and Privacy Policy.", **kwargs)
+
+
+def remember_me_field() -> serializers.BooleanField:
+    return serializers.BooleanField(
+        required=False,
+        default=True,
+        help_text="Keep me signed in. False: signed out after 12 hours without use.",
+    )
+
+
 class RegisterSerializer(serializers.Serializer[Any]):
     email = serializers.EmailField(max_length=254)
     password = password_field()
     full_name = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+    phone = phone_field()
+    accept_terms = accept_terms_field()
+
+    def validate_accept_terms(self, value: bool) -> bool:
+        if not value:
+            raise serializers.ValidationError(
+                "Accept the Terms and Privacy Policy to create an account.", code="terms_required"
+            )
+        return value
 
 
 class TokenSerializer(serializers.Serializer[Any]):
@@ -26,12 +60,36 @@ class EmailSerializer(serializers.Serializer[Any]):
 
 
 class LoginSerializer(serializers.Serializer[Any]):
-    email = serializers.EmailField(max_length=254)
+    identifier = serializers.CharField(
+        max_length=254, required=False, help_text="Email address or verified phone number."
+    )
+    email = serializers.EmailField(
+        max_length=254, required=False, help_text="Older name for identifier."
+    )
     password = password_field()
     device_label = serializers.CharField(
         max_length=100, required=False, allow_blank=True, default=""
     )
     use_cookie = serializers.BooleanField(required=False, default=False)
+    remember_me = remember_me_field()
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        attrs["identifier"] = attrs.get("identifier") or attrs.pop("email", "")
+        if not attrs["identifier"]:
+            raise serializers.ValidationError(
+                {"identifier": "Enter your email or phone number."}, code="required"
+            )
+        return attrs
+
+
+class GoogleSerializer(serializers.Serializer[Any]):
+    credential = serializers.CharField(max_length=5000, help_text="The ID token from Google.")
+    accept_terms = accept_terms_field(required=False, default=False)
+    device_label = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, default=""
+    )
+    use_cookie = serializers.BooleanField(required=False, default=False)
+    remember_me = remember_me_field()
 
 
 class MFAVerifySerializer(serializers.Serializer[Any]):

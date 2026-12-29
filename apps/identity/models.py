@@ -58,10 +58,9 @@ class User(UUIDPrimaryKeyModel, TimeStampedModel, AbstractBaseUser, PermissionsM
         unique=True,
         error_messages={"unique": _("A user with this email address already exists.")},
     )
-    phone = models.CharField(
+    phone = models.CharField(  # noqa: DJ001 - NULL means none given
         _("phone number"),
         max_length=16,
-        unique=True,
         null=True,
         blank=True,
         validators=[validate_e164_phone],
@@ -82,6 +81,8 @@ class User(UUIDPrimaryKeyModel, TimeStampedModel, AbstractBaseUser, PermissionsM
     )
     email_verified_at = models.DateTimeField(null=True, blank=True)
     phone_verified_at = models.DateTimeField(null=True, blank=True)
+    terms_accepted_at = models.DateTimeField(null=True, blank=True)
+    terms_version = models.CharField(max_length=20, blank=True)
 
     objects: ClassVar[UserManager] = UserManager()
 
@@ -97,6 +98,12 @@ class User(UUIDPrimaryKeyModel, TimeStampedModel, AbstractBaseUser, PermissionsM
             models.CheckConstraint(
                 condition=models.Q(email=Lower("email")),
                 name="identity_user_email_lowercase",
+            ),
+            # Only a proven number is reserved, so nobody can block someone else's.
+            models.UniqueConstraint(
+                fields=["phone"],
+                condition=models.Q(phone_verified_at__isnull=False),
+                name="identity_user_verified_phone_unique",
             ),
             models.CheckConstraint(
                 condition=models.Q(phone__isnull=True)
@@ -153,6 +160,8 @@ class AuthSession(UUIDPrimaryKeyModel, TimeStampedModel):
     last_used_at = models.DateTimeField()
     expires_at = models.DateTimeField(help_text="Sliding expiry, extended on each refresh.")
     absolute_expires_at = models.DateTimeField(help_text="Hard limit; re-login required.")
+    # False when "Keep me signed in" was off: short expiry, cookie ends with the browser.
+    persistent = models.BooleanField(default=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
     revoked_reason = models.CharField(max_length=40, blank=True)
 
@@ -201,6 +210,7 @@ class OneTimeToken(UUIDPrimaryKeyModel):
         EMAIL_CHANGE = "email_change", "Email change"
         PASSWORD_RESET = "password_reset", "Password reset"
         MFA_CHALLENGE = "mfa_challenge", "MFA challenge"
+        PHONE_VERIFICATION = "phone_verification", "Phone verification"
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="one_time_tokens")
     purpose = models.CharField(max_length=30, choices=Purpose.choices)
@@ -223,8 +233,33 @@ class OneTimeToken(UUIDPrimaryKeyModel):
         return self.used_at is None and (now or timezone.now()) < self.expires_at
 
 
+class ExternalIdentity(UUIDPrimaryKeyModel, TimeStampedModel):
+    """A sign-in provider account linked to a user."""
+
+    class Provider(models.TextChoices):
+        GOOGLE = "google", "Google"
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="external_identities")
+    provider = models.CharField(max_length=20, choices=Provider.choices)
+    subject = models.CharField(max_length=255)
+
+    class Meta:
+        db_table = "identity_externalidentity"
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["provider", "subject"], name="identity_external_subject_unique"
+            ),
+            models.UniqueConstraint(
+                fields=["provider", "user"], name="identity_external_user_unique"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.provider} account of {self.user_id}"
+
+
 class TOTPDevice(UUIDPrimaryKeyModel, TimeStampedModel):
-    """Authenticator-app secret, encrypted at rest (apps/identity/crypto.py)."""
+    """Authenticator-app secret, encrypted at rest (common/crypto.py)."""
 
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="totp_device")
     encrypted_secret = models.TextField()

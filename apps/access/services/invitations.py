@@ -25,9 +25,14 @@ from common.tenancy.context import tenant_context, user_context
 from common.tokens import hash_secret, new_secret
 
 from .. import selectors
-from ..authorization import AccessContext, ensure_can_grant
+from ..authorization import AccessContext
 from ..models import Invitation, Membership, Role, RoleAssignment
-from .members import role_spec_permissions
+from .members import (
+    ensure_can_grant_role,
+    publish_sensitive_grant,
+    role_spec_permissions,
+    sensitive_codes,
+)
 
 INVITATION_TTL = timedelta(days=7)
 
@@ -41,6 +46,8 @@ class InvalidInvitation(BusinessRuleViolation):
 class InvitationPreview:
     organisation_name: str
     email: str
+    full_name: str
+    account_exists: bool  # sign in to accept, instead of creating an account
     role_name: str
     invited_by: str
     expires_at: datetime
@@ -81,13 +88,15 @@ def create_invitation(
     ctx: AccessContext,
     *,
     email: str,
+    full_name: str = "",
     template_key: str | None = None,
     role: Role | None = None,
     branch: Branch | None = None,
 ) -> Invitation:
     email = UserManager.normalize_email(email)
-    codes = role_spec_permissions(template_key=template_key, role=role)
-    ensure_can_grant(ctx, codes, branch_id=branch.id if branch else None)
+    codes = ensure_can_grant_role(
+        ctx, template_key=template_key, role=role, branch_id=branch.id if branch else None
+    )
     if Membership.objects.filter(user__email=email, status=Membership.Status.ACTIVE).exists():
         raise ConflictError(
             _("This person is already a member."), code="already_member", field="email"
@@ -102,6 +111,7 @@ def create_invitation(
     raw, token_hash = _new_token(ctx.organisation_id)
     invitation = Invitation.objects.create(
         email=email,
+        full_name=full_name,
         token_hash=token_hash,
         template_key=template_key,
         role=role,
@@ -115,7 +125,11 @@ def create_invitation(
         actor_id=ctx.user_id,
         resource_type="invitation",
         resource_id=invitation.id,
-        metadata={"template_key": template_key, "role_id": str(role.id) if role else None},
+        metadata={
+            "template_key": template_key,
+            "role_id": str(role.id) if role else None,
+            "sensitive": sensitive_codes(codes),
+        },
     )
     _send(ctx.organisation.name, invitation, raw, ctx.user)
     return invitation
@@ -189,6 +203,8 @@ def preview_invitation(raw: str) -> InvitationPreview:
         return InvitationPreview(
             organisation_name=invitation.organisation.name,
             email=invitation.email,
+            full_name=invitation.full_name,
+            account_exists=User.objects.filter(email=invitation.email).exists(),
             role_name=selectors.role_label(
                 template_key=invitation.template_key, role=invitation.role
             ),
@@ -213,7 +229,7 @@ def _accept(invitation: Invitation, user: User) -> Membership:
         )
     # The invitation already holds a seat; re-check in case the plan was lowered since.
     active = Membership.objects.filter(status=Membership.Status.ACTIVE).count()
-    ensure_within_limit(entitlements_for(invitation.organisation_id), "max_members", current=active)
+    ensure_within_limit(entitlements_for(invitation.organisation), "max_members", current=active)
     now = timezone.now()
     if membership is None:
         membership = Membership.objects.create(user=user, joined_at=now)
@@ -222,13 +238,26 @@ def _accept(invitation: Invitation, user: User) -> Membership:
         membership.joined_at, membership.left_at = now, None
         membership.save(update_fields=["status", "joined_at", "left_at", "updated_at"])
     if invitation.branch is None or invitation.branch.is_active:
-        RoleAssignment.objects.create(
+        assignment = RoleAssignment.objects.create(
             membership=membership,
             template_key=invitation.template_key,
             role=invitation.role,
             branch=invitation.branch,
             granted_by=invitation.invited_by,
         )
+        sensitive = sensitive_codes(
+            role_spec_permissions(template_key=invitation.template_key, role=invitation.role)
+        )
+        if sensitive:  # the same notice to Owners as a direct grant
+            publish_sensitive_grant(
+                invitation.organisation_id,
+                granted_by=invitation.invited_by_id,
+                role_name=selectors.role_label(
+                    template_key=invitation.template_key, role=invitation.role
+                ),
+                sensitive=sensitive,
+                assignment_id=str(assignment.id),
+            )
     invitation.status = Invitation.Status.ACCEPTED
     invitation.accepted_at = now
     invitation.accepted_by = user

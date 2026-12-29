@@ -1,4 +1,4 @@
-"""Encryption of small secrets at rest (TOTP seeds).
+"""Encryption of small secrets at rest (TOTP seeds, payment-provider credentials, national IDs).
 
 Uses Fernet (AES-128-CBC + HMAC-SHA256). ``FIELD_ENCRYPTION_KEYS`` is a list: the
 first key encrypts, all keys decrypt, so keys can be rotated without downtime.

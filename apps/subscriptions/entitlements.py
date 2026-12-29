@@ -49,14 +49,19 @@ class PlanLimitReached(PermissionDeniedError):
 
 @dataclass(frozen=True)
 class Entitlements:
-    modules: frozenset[str]
+    modules: frozenset[str]  # in the plan and chosen by the organisation
     limits: Mapping[str, int | None]
     plan_code: str | None = None
     status: str | None = None
     overrides: tuple[str, ...] = field(default=())
+    features: frozenset[str] = frozenset()  # chosen parts of an industry
+    plan_modules: frozenset[str] = frozenset()  # what could be chosen
 
     def has_module(self, module: str) -> bool:
         return module in PLATFORM_MODULES or module in self.modules
+
+    def has_feature(self, feature: str | None) -> bool:
+        return feature is None or feature in self.features
 
     def limit(self, key: str) -> int | None:
         if key not in LIMITS:

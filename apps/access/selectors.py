@@ -31,7 +31,7 @@ def assignment_permissions(assignment: RoleAssignment) -> frozenset[str]:
 
 def grants_for(membership: Membership) -> tuple[Grant, ...]:
     assignments = RoleAssignment.objects.filter(membership=membership).select_related("role")
-    return tuple(Grant(assignment_permissions(a), a.branch_id) for a in assignments)
+    return tuple(Grant(assignment_permissions(a), a.branch_id, a.template_key) for a in assignments)
 
 
 def membership_permissions(membership: Membership) -> frozenset[str]:

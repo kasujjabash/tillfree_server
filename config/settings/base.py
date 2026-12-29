@@ -45,6 +45,7 @@ INSTALLED_APPS = [
     # Domains
     "apps.audit",
     "apps.events",
+    "apps.encryption",
     "apps.identity",
     "apps.localisation",
     "apps.organisations",
@@ -52,6 +53,12 @@ INSTALLED_APPS = [
     "apps.notifications",
     "apps.documents",
     "apps.access",
+    "apps.people",
+    "apps.customers",
+    "apps.inventory",
+    "apps.billing",
+    "apps.finance",
+    "apps.healthcare",
 ]
 
 MIDDLEWARE = [
@@ -153,16 +160,23 @@ AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
     {
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
-        "OPTIONS": {"min_length": 10},
+        "OPTIONS": {"min_length": 12},
     },
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
-    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
+    {"NAME": "apps.identity.password_validation.CompositionValidator"},
 ]
 
 # Tokens (docs/architecture/adr/0004-authentication-tokens.md)
 ACCESS_TOKEN_LIFETIME_SECONDS = env_int("ACCESS_TOKEN_LIFETIME_SECONDS", 10 * 60)
 REFRESH_TOKEN_SLIDING_SECONDS = env_int("REFRESH_TOKEN_SLIDING_SECONDS", 30 * 24 * 3600)
 REFRESH_TOKEN_ABSOLUTE_SECONDS = env_int("REFRESH_TOKEN_ABSOLUTE_SECONDS", 90 * 24 * 3600)
+# "Keep me signed in" switched off (e.g. a shared computer at a clinic).
+SHORT_SESSION_SLIDING_SECONDS = env_int("SHORT_SESSION_SLIDING_SECONDS", 12 * 3600)
+SHORT_SESSION_ABSOLUTE_SECONDS = env_int("SHORT_SESSION_ABSOLUTE_SECONDS", 24 * 3600)
+# Continue with Google: the OAuth web client ID. Empty = switched off.
+GOOGLE_CLIENT_ID = env_str("GOOGLE_CLIENT_ID", "")
+# Stored with each new account; change it when the Terms or Privacy Policy change.
+TERMS_VERSION = env_str("TERMS_VERSION", "2026-12")
 JWT_ISSUER = "tillfree"
 JWT_AUDIENCE = "tillfree-api"
 
@@ -185,10 +199,36 @@ def derived_secret(secret_key: str, purpose: str) -> bytes:
     return hashlib.sha256(f"{purpose}:{secret_key}".encode()).digest()
 
 
+def parse_aes_key(raw: str, name: str) -> bytes:
+    try:
+        key = base64.urlsafe_b64decode(raw)
+    except ValueError:
+        key = b""
+    if len(key) != 32:
+        raise ImproperlyConfigured(f"{name} needs 32 random bytes, urlsafe-base64 encoded.")
+    return key
+
+
+def parse_master_keys(raw: str) -> dict[str, bytes]:
+    """``DATA_MASTER_KEYS="kid1:key1,kid2:key2"``; the first wraps new data keys, all unwrap."""
+    keys: dict[str, bytes] = {}
+    for item in filter(None, (part.strip() for part in raw.split(","))):
+        kid, _sep, key = item.partition(":")
+        if not kid:
+            raise ImproperlyConfigured("Each data master key must be kid:key.")
+        keys[kid] = parse_aes_key(key, "DATA_MASTER_KEYS")
+    return keys
+
+
 JWT_SIGNING_KEYS = parse_signing_keys(env_str("JWT_SIGNING_KEYS", ""))
 JWT_ACTIVE_KEY_ID = next(iter(JWT_SIGNING_KEYS), "")
 # Fernet keys (urlsafe base64, 32 bytes) for secrets at rest; first encrypts, all decrypt.
 FIELD_ENCRYPTION_KEYS = env_list("FIELD_ENCRYPTION_KEYS", "")
+# Patient data (ADR-0008): master keys wrap each organisation's data key. LOOKUP_HASH_KEY
+# makes encrypted phone numbers and NINs findable; changing it means re-indexing them.
+DATA_MASTER_KEYS = parse_master_keys(env_str("DATA_MASTER_KEYS", ""))
+_lookup_key = env_str("LOOKUP_HASH_KEY", "")
+LOOKUP_HASH_KEY = parse_aes_key(_lookup_key, "LOOKUP_HASH_KEY") if _lookup_key else b""
 
 REFRESH_COOKIE_NAME = "tf_refresh"
 REFRESH_COOKIE_PATH = "/api/v1/auth/"
@@ -206,7 +246,13 @@ EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", False)
 EMAIL_TIMEOUT = 10
 DEFAULT_FROM_EMAIL = env_str("DEFAULT_FROM_EMAIL", "Tillfree <no-reply@localhost>")
 
+# Public base URL of this API (for provider callbacks such as MTN MoMo). Optional.
+PUBLIC_API_URL = env_str("PUBLIC_API_URL", "")
+
 # ------------------------------------------------------------------ subscriptions
+# Off while Tillfree is being built: no trial, no limits, every module available. When this
+# is switched on, organisations without a subscription get only the minimal limits.
+PLANS_ENABLED = env_bool("PLANS_ENABLED", False)
 DEFAULT_PLAN_CODE = env_str("DEFAULT_PLAN_CODE", "starter")
 
 # ------------------------------------------------------------------ notifications (SMS)
@@ -254,7 +300,7 @@ STORAGES: dict[str, dict[str, Any]] = {
 REST_FRAMEWORK: dict[str, Any] = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["apps.identity.authentication.AccessTokenAuthentication"],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
-    "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
+    "DEFAULT_RENDERER_CLASSES": ["common.api.renderers.ExactJSONRenderer"],
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
     "DEFAULT_PAGINATION_CLASS": "common.api.pagination.DefaultCursorPagination",
     "DEFAULT_FILTER_BACKENDS": [
@@ -274,6 +320,8 @@ REST_FRAMEWORK: dict[str, Any] = {
         "auth_mfa": env_str("THROTTLE_AUTH_MFA_RATE", "10/min"),
         "auth_register": env_str("THROTTLE_AUTH_REGISTER_RATE", "10/hour"),
         "auth_email": env_str("THROTTLE_AUTH_EMAIL_RATE", "10/hour"),
+        "auth_sms": env_str("THROTTLE_AUTH_SMS_RATE", "5/hour"),
+        "invitation_bulk": env_str("THROTTLE_INVITATION_BULK_RATE", "20/hour"),
         "auth_token": env_str("THROTTLE_AUTH_TOKEN_RATE", "30/hour"),
         "auth_refresh": env_str("THROTTLE_AUTH_REFRESH_RATE", "60/min"),
         "auth_sensitive": env_str("THROTTLE_AUTH_SENSITIVE_RATE", "10/hour"),
@@ -299,6 +347,26 @@ SPECTACULAR_SETTINGS = {
         "MembershipStatusEnum": "apps.access.models.Membership.Status",
         "InvitationStatusEnum": "apps.access.models.Invitation.Status",
         "SupportGrantStatusEnum": "apps.access.models.SupportAccessGrant.Status",
+        "SubscriptionStatusEnum": "apps.subscriptions.models.Subscription.Status",
+        "SubscriptionInvoiceStatusEnum": "apps.subscriptions.models.SubscriptionInvoice.Status",
+        "FileStatusEnum": "apps.documents.models.FileObject.Status",
+        "DeliveryStatusEnum": "apps.notifications.models.NotificationDelivery.Status",
+        "StaffStatusEnum": "apps.people.models.StaffProfile.Status",
+        "CustomerKindEnum": "apps.customers.models.Customer.Kind",
+        "ProductKindEnum": "apps.inventory.models.Product.Kind",
+        "StockMovementKindEnum": "apps.inventory.models.StockMovement.Kind",
+        "PurchaseOrderStatusEnum": "apps.inventory.models.PurchaseOrder.Status",
+        "InvoiceStatusEnum": "apps.billing.models.Invoice.Status",
+        "PaymentStatusEnum": "apps.billing.models.Payment.Status",
+        "PaymentMethodEnum": "apps.billing.models.Payment.Method",
+        "InstantPaymentMethodEnum": "apps.billing.api.views.INSTANT_METHOD_CHOICES",
+        "ExportKindEnum": "apps.finance.models.ReportExport.Kind",
+        "ExportStatusEnum": "apps.finance.models.ReportExport.Status",
+        "PatientStatusEnum": "apps.healthcare.models.Patient.Status",
+        "ConsentMethodEnum": "apps.healthcare.models.Consent.Method",
+        "AppointmentKindEnum": "apps.healthcare.models.Appointment.Kind",
+        "AppointmentStatusEnum": "apps.healthcare.models.Appointment.Status",
+        "PatientAccessActionEnum": "apps.healthcare.models.PatientAccessLog.Action",
     },
 }
 
@@ -355,6 +423,7 @@ CELERY_BEAT_SCHEDULE: dict[str, Any] = {
         "task": "apps.subscriptions.tasks.renew_due_subscriptions",
         "schedule": 6 * 3600.0,
     },
+    "stock-alerts": {"task": "apps.inventory.tasks.send_stock_alerts", "schedule": 24 * 3600.0},
     "purge-stale-uploads": {
         "task": "apps.documents.tasks.purge_stale_uploads",
         "schedule": 24 * 3600.0,
@@ -382,3 +451,8 @@ def fill_dev_keys(secret_key: str) -> tuple[dict[str, str], list[str]]:
     jwt_keys = {"dev": base64.urlsafe_b64encode(derived_secret(secret_key, "jwt")).decode()}
     fernet = [base64.urlsafe_b64encode(derived_secret(secret_key, "field-encryption")).decode()]
     return jwt_keys, fernet
+
+
+def fill_dev_data_keys(secret_key: str) -> tuple[dict[str, bytes], bytes]:
+    """Patient-data keys derived from SECRET_KEY, for development and tests only."""
+    return {"dev": derived_secret(secret_key, "data-master")}, derived_secret(secret_key, "lookup")

@@ -11,10 +11,10 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from apps.audit.public import record
+from common.crypto import decrypt, encrypt
 from common.exceptions import BusinessRuleViolation, ConflictError
 from common.mail import queue_email
 
-from ..crypto import decrypt, encrypt
 from ..models import RecoveryCode, TOTPDevice, User
 from .sessions import revoke_all_sessions
 

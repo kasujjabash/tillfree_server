@@ -9,7 +9,8 @@ import secrets
 from typing import Any
 from uuid import UUID
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.utils import timezone
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
 
@@ -17,9 +18,16 @@ from apps.audit.public import record
 from apps.localisation.public import ensure_country_enabled, ensure_currency_active
 from common.exceptions import BusinessRuleViolation
 
-from .models import Branch, Department, Organisation, OrganisationSettings
+from .models import Branch, Department, NumberSequence, Organisation, OrganisationSettings
 
-ORGANISATION_EDITABLE = ("name", "legal_name", "default_timezone", "default_locale")
+DETAIL_FIELDS = ("organisation_type", "size", "contact_email", "contact_phone")
+ORGANISATION_EDITABLE = (
+    "name",
+    "legal_name",
+    "default_timezone",
+    "default_locale",
+    *DETAIL_FIELDS,
+)
 SETTINGS_EDITABLE = ("require_mfa", "financial_year_start_month")
 BRANCH_EDITABLE = (
     "name",
@@ -34,6 +42,7 @@ BRANCH_EDITABLE = (
     "postal_code",
     "directions",
     "is_active",
+    "is_main",
 )
 
 
@@ -61,11 +70,13 @@ def create_organisation_record(
     default_timezone: str = "",
     default_locale: str = "",
     legal_name: str = "",
+    **details: str,
 ) -> Organisation:
     """Create the tenant root. Call ``initialise_organisation`` inside its tenant context.
 
     The country must be enabled on the platform. Currency, timezone and language default
     to the country's defaults; nothing is assumed about any particular country.
+    ``details`` are any of ``DETAIL_FIELDS``.
     """
     country = ensure_country_enabled(country_code)
     base_currency = base_currency or country.default_currency_id
@@ -80,6 +91,7 @@ def create_organisation_record(
         base_currency=base_currency,
         default_timezone=default_timezone,
         default_locale=default_locale,
+        **details,
     )
     organisation.full_clean()
     organisation.save()
@@ -108,6 +120,63 @@ def update_organisation(
             metadata={"fields": changed},
         )
     return organisation
+
+
+@transaction.atomic
+def set_workspace(
+    organisation: Organisation, *, industries: list[str], modules: list[str], actor_id: UUID
+) -> Organisation:
+    """Save the industries and modules in use. The subscriptions domain checks them first."""
+    changed = _apply(
+        organisation, {"industries": industries, "modules": modules}, ("industries", "modules")
+    )
+    if changed:
+        organisation.save(update_fields=[*changed, "updated_at"])
+        record(
+            "organisation.modules_changed",
+            organisation_id=organisation.id,
+            actor_id=actor_id,
+            resource_type="organisation",
+            resource_id=organisation.id,
+            metadata={"industries": industries, "modules": modules},
+        )
+    return organisation
+
+
+@transaction.atomic
+def set_logo(organisation: Organisation, file_id: UUID | None, *, actor_id: UUID) -> Organisation:
+    if organisation.logo_file_id != file_id:
+        organisation.logo_file_id = file_id
+        organisation.save(update_fields=["logo_file_id", "updated_at"])
+        record(
+            "organisation.logo_changed",
+            organisation_id=organisation.id,
+            actor_id=actor_id,
+            resource_type="organisation",
+            resource_id=organisation.id,
+            metadata={"file_id": str(file_id) if file_id else None},
+        )
+    return organisation
+
+
+@transaction.atomic
+def complete_onboarding(settings: OrganisationSettings, *, actor_id: UUID) -> None:
+    if settings.onboarding_completed_at is None:
+        settings.onboarding_completed_at = timezone.now()
+        settings.save(update_fields=["onboarding_completed_at", "updated_at"])
+        record(
+            "organisation.onboarding_completed",
+            organisation_id=settings.organisation_id,
+            actor_id=actor_id,
+            resource_type="organisation",
+            resource_id=settings.organisation_id,
+        )
+
+
+def mark_next_step_done(settings: OrganisationSettings, key: str) -> None:
+    if key not in settings.next_steps_done:
+        settings.next_steps_done = [*settings.next_steps_done, key]
+        settings.save(update_fields=["next_steps_done", "updated_at"])
 
 
 def list_organisations() -> Any:
@@ -144,6 +213,15 @@ def update_settings(
 
 
 # ------------------------------------------------------------------ branches
+def _replace_main_branch(branch: Branch) -> None:
+    """Exactly one main branch: the new one takes over from the old one."""
+    if not branch.is_active:
+        raise BusinessRuleViolation(
+            _("The main branch must be active."), code="main_branch_inactive", field="is_main"
+        )
+    Branch.objects.filter(is_main=True).exclude(pk=branch.pk).update(is_main=False)
+
+
 @transaction.atomic
 def create_branch(organisation: Organisation, data: dict[str, Any], *, actor_id: UUID) -> Branch:
     values = {f: data[f] for f in BRANCH_EDITABLE if f in data}
@@ -151,6 +229,10 @@ def create_branch(organisation: Organisation, data: dict[str, Any], *, actor_id:
     values.setdefault("timezone", organisation.default_timezone)
     ensure_country_enabled(values["country_code"])
     branch = Branch(organisation=organisation, **values)
+    if not Branch.objects.filter(is_main=True).exists() and branch.is_active:
+        branch.is_main = True  # the first branch
+    elif branch.is_main:
+        _replace_main_branch(branch)
     branch.full_clean()
     branch.save()
     record(
@@ -165,7 +247,16 @@ def create_branch(organisation: Organisation, data: dict[str, Any], *, actor_id:
 
 @transaction.atomic
 def update_branch(branch: Branch, changes: dict[str, Any], *, actor_id: UUID) -> Branch:
+    was_main = branch.is_main
     changed = _apply(branch, changes, BRANCH_EDITABLE)
+    if was_main and not branch.is_main:
+        raise BusinessRuleViolation(
+            _("Make another branch the main one instead."),
+            code="main_branch_required",
+            field="is_main",
+        )
+    if branch.is_main and ("is_main" in changed or "is_active" in changed):
+        _replace_main_branch(branch)
     if "country_code" in changed:
         ensure_country_enabled(branch.country_code)
     if changed:
@@ -184,7 +275,7 @@ def update_branch(branch: Branch, changes: dict[str, Any], *, actor_id: UUID) ->
 
 def list_branches(*, branch_ids: set[UUID] | None = None) -> Any:
     """Branches of the current organisation; ``branch_ids`` limits to permitted ones."""
-    branches = Branch.objects.order_by("name")
+    branches = Branch.objects.order_by("-is_main", "name")
     if branch_ids is not None:
         branches = branches.filter(id__in=branch_ids)
     return branches
@@ -270,3 +361,27 @@ def list_departments() -> Any:
 
 def get_department(department_id: UUID | str) -> Department | None:
     return Department.objects.filter(pk=department_id).first()
+
+
+# ------------------------------------------------------------------ document numbers
+def next_number(key: str, *, prefix: str, period: str) -> str:
+    """Next number like ``INV-2026-000042``. Locks the sequence row, so concurrent callers
+    get distinct numbers; call inside the transaction that uses the number (gap-free)."""
+    try:
+        with transaction.atomic():
+            NumberSequence.objects.create(key=key, period=period)
+    except IntegrityError:
+        pass  # already exists
+    sequence = NumberSequence.objects.select_for_update().get(key=key, period=period)
+    value = sequence.next_value
+    sequence.next_value = value + 1
+    sequence.save(update_fields=["next_value", "updated_at"])
+    return f"{prefix}-{period}-{value:06d}"
+
+
+def local_date(place: Branch | Organisation, at: Any = None) -> Any:
+    """The business date in the branch's (or organisation's) timezone, never the server's."""
+    from zoneinfo import ZoneInfo
+
+    zone = place.timezone if isinstance(place, Branch) else place.default_timezone
+    return (at or timezone.now()).astimezone(ZoneInfo(zone)).date()

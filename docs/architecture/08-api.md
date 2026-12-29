@@ -85,6 +85,8 @@ Domain services raise typed exceptions (`common.exceptions.BusinessRuleViolation
 
 `IdempotencyRecord(organisation_id, user_id, key, request_fingerprint, response_status, response_body, created_at)` with a unique constraint on `(organisation_id, user_id, key)`, stored in PostgreSQL inside the same transaction as the operation. A repeat with the same key and same body returns the stored response; same key with a different body returns `409 idempotency_key_reused`. Records expire after 24 h. This also supports clients that retry after a network drop, which matters on mobile networks.
 
+**As implemented in Phase 4:** money operations are idempotent at the record level rather than through a generic table. A sale's `client_reference` and a payment's `Idempotency-Key` are unique per organisation, so a retry returns the original sale or payment. The generic `IdempotencyRecord` is still planned for other endpoints that need it.
+
 ## 7. Rate limiting
 
 Redis-backed DRF throttles, layered: anonymous per IP, authenticated per user, per organisation (protects the platform from one noisy tenant), and stricter scopes for auth endpoints. Limits are configuration, not code.
@@ -147,3 +149,64 @@ The interactive reference, generated from code, is at `/api/docs/` (Swagger UI) 
 | `POST /platform/organisations/{id}/entitlement-overrides/`, `POST /platform/organisations/{id}/invoices/{invoice_id}/mark-paid/` | platform staff + two-step | Grant exceptions; record payments |
 
 Plan limits return `403 plan_limit_reached`; modules outside the plan return `403 module_not_enabled`.
+
+## 11. Implemented endpoints (Phase 4)
+
+All are tenant endpoints (`X-Organisation-ID`); each action declares its permission, shown in the OpenAPI schema.
+
+| Endpoint | Purpose |
+|----------|---------|
+| `/staff/` | Staff profiles; personal details only with `people.staff.view_personal` |
+| `/customers/` (`?search=`) | Customers |
+| `/product-categories/`, `/products/` (`?search=`), `/suppliers/` | Catalogue and suppliers; products show stock on hand |
+| `GET /stock/batches/`, `GET /stock/movements/` | Batches and the movement ledger |
+| `POST /stock/receive/`, `/stock/write-off/`, `/stock/count/`, `/stock/transfer/` | Stock changes (transfer takes `from_branch` and `to_branch`) |
+| `GET /stock/alerts/`, `GET /stock/valuation/` | Low, expiring and expired stock; stock value at cost |
+| `/purchase-orders/` + `order/`, `receive/`, `cancel/` | Procurement |
+| `POST /sales/` | Counter sale: invoice, stock and payments in one request, idempotent by `client_reference` |
+| `/invoices/` + `issue/`, `void/`, `refund/`, `payments/`, `mobile-money/` | Invoices; payments accept `Idempotency-Key` |
+| `GET /payments/{id}/` | Payment status (poll after a mobile-money request) |
+| `POST /payments/callbacks/mtn-momo/{organisation}/{payment}/` | Provider callback (no auth; only triggers a status check) |
+| `GET/PATCH /billing/settings/`, `GET/PUT /billing/payment-providers/mtn-momo/` | VAT registration and pricing; provider credentials (write-only) |
+| `GET /reports/sales/`, `GET /reports/top-products/` | Totals, tax, cost of goods, gross profit, payments by method; by day and branch |
+| `/reports/exports/` | Request a CSV export; download through `/files/{id}/download/` when ready |
+
+Stock shortfalls return `409 insufficient_stock`.
+
+## 12. Implemented endpoints (Healthcare)
+
+Tenant endpoints, module `healthcare`, two-step verification required (except consent wording).
+
+| Endpoint | Purpose |
+|----------|---------|
+| `GET/POST /consent-forms/` | Consent wording; publishing creates a new version |
+| `GET /patients/`, `POST /patients/search/` | Patients you may see. Search body: `query` (part of a name, or the patient number), `phone`, `nin` |
+| `POST /patients/` | Register with `consent`; safe to retry with the same `client_reference` (a repeat answers 200) |
+| `GET/PATCH /patients/{id}/` | The record |
+| `GET/POST /patients/{id}/consents/` | Consent history; give again or withdraw |
+| `GET/PUT /patients/{id}/sensitive-flags/` | Separate permissions |
+| `GET/POST /patients/{id}/care-team/`, `POST .../care-team/{assignment}/end/` | Who cares for the patient |
+| `GET /patients/{id}/access-log/` (`?action=view`) | Who saw or changed what |
+| `GET /appointments/?start=&end=` (`branch`, `staff`, `patient`, `status`) | Calendar, at most 62 days |
+| `POST /appointments/`, `GET/PATCH /appointments/{id}/` | Book (idempotent by `client_reference`), move, reassign |
+| `POST /appointments/{id}/confirm/`, `complete/`, `no-show/`, `cancel/` | Status changes |
+
+Overlaps return `409 patient_busy` or `409 staff_busy`.
+
+## 13. Implemented endpoints (Sign-in and onboarding screens)
+
+| Screen | Endpoint | Notes |
+|--------|----------|-------|
+| Create account | `POST /auth/register/` | `email`, `password`, `full_name`, `phone`, `accept_terms` (must be true). `409 email_taken`. Password: 12+ characters, upper and lower case, a number or symbol |
+| Check your email | `POST /auth/verify-email/`, `verify-email/resend/` | Needed before creating an organisation (not after Google) |
+| Welcome back | `POST /auth/login/` | `identifier` (email or verified phone), `password`, `remember_me` (false = 12-hour session, cookie ends with the browser) |
+| Continue with Google | `POST /auth/google/` | `credential` (Google ID token), `accept_terms` for new accounts (`400 terms_required`). Off until `GOOGLE_CLIENT_ID` is set |
+| Verify phone | `POST /me/phone/send-code/`, `/me/phone/verify/` | Six-digit SMS code, 10 minutes, 5 attempts |
+| Organisation | `GET /organisation-options/`, `POST /organisations/`, `PATCH /organisations/current/` | `organisation_type`, `size`, `contact_email`, `contact_phone`. A type suggests its `industry` |
+| Logo | `POST /files/` (+ upload, `complete/`), then `PUT/GET/DELETE /organisations/current/logo/` | PNG, JPEG or WebP; SVG can carry scripts and is refused |
+| Operating environment | `GET /industries/`, `PUT /organisations/current/modules/` `{"industries": [...]}` | A new industry starts with its default modules |
+| Branches and departments | `/branches/`, `/departments/` | The first branch is `is_main`; setting another moves it |
+| Modules | `GET/PUT /organisations/current/modules/` `{"modules": [...]}` | Replaces the selection. `built: false` = can be chosen, no API yet |
+| Invite team | `POST /invitations/`, `/invitations/bulk/`, `/invitations/bulk-csv/` | Bulk answers 200 with a result per row, at most 100. `GET /role-templates/` says which `module` a role needs |
+| Workspace ready | `GET /organisations/current/onboarding/`, `POST .../complete/`, `POST .../next-steps/{key}/done/` | `current_step` tells where to resume |
+| Dashboard | `GET /me/access/` | `organisation.industries` picks the experience, `modules` its sections, `permissions` what this person may do |

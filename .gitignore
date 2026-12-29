@@ -12,3 +12,8 @@ venv/
 .coverage
 htmlcov/
 celerybeat-schedule*
+
+# Kept on this computer only, never pushed
+*.pdf
+README.md
+brief.md

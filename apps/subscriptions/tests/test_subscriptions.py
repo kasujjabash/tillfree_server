@@ -17,7 +17,7 @@ from apps.subscriptions.models import (
 from apps.subscriptions.services import entitlements_for, renew_if_due
 from common.tenancy.context import tenant_context, user_context
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures("plans_on")]
 
 
 def _subscription(org) -> Subscription:
@@ -168,5 +168,5 @@ def test_cancellation_takes_effect_at_period_end(new_org, client_for):
         )
     assert renew_if_due(org.id) == "cancelled"
     with tenant_context(org.id), transaction.atomic():
-        ent = entitlements_for(org.id)
+        ent = entitlements_for(org)
     assert ent.status is None and ent.limit("max_branches") == 1  # falls back to minimal limits

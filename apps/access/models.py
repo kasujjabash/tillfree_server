@@ -136,6 +136,7 @@ class Invitation(TenantModel):
         REVOKED = "revoked", _("Revoked")
 
     email = models.EmailField(max_length=254)
+    full_name = models.CharField(max_length=200, blank=True)
     token_hash = models.CharField(max_length=64, unique=True)
     template_key = models.CharField(max_length=50, null=True, blank=True)  # noqa: DJ001 - NULL means 'custom role' (check constraint)
     role = models.ForeignKey(

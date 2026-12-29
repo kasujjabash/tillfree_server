@@ -66,25 +66,35 @@ def tenant_context(organisation_id: UUID, *, using: str = DEFAULT_DB_ALIAS) -> I
     if not isinstance(organisation_id, UUID):
         raise TypeError("organisation_id must be a UUID")
 
+    connection = connections[using]
     current = _current_organisation_id.get()
     if current is not None:
         if current != organisation_id:
             raise TenantContextConflict(
                 "Cannot switch organisation inside an active tenant context."
             )
-        yield
-        return
+        if connection.in_atomic_block:
+            # Same organisation, same open transaction: the database setting is live.
+            yield
+            return
+        # The marker outlived its transaction (should not happen, see below): start a
+        # fresh transaction rather than trust a database setting that no longer exists.
 
-    connection = connections[using]
     token = _current_organisation_id.set(organisation_id)
     structlog.contextvars.bind_contextvars(organisation_id=str(organisation_id))
     try:
         with transaction.atomic(using=using):
             _set_db_setting(connection, DB_SETTING, str(organisation_id))
-            yield
+            try:
+                yield
+            finally:
+                # Clear the marker BEFORE the transaction commits: on-commit callbacks
+                # (event relays, emails) run during commit and must start without a
+                # tenant, establishing their own context, never inheriting a marker
+                # whose database setting has already ended with this transaction.
+                _current_organisation_id.reset(token)
+                structlog.contextvars.unbind_contextvars("organisation_id")
     finally:
-        _current_organisation_id.reset(token)
-        structlog.contextvars.unbind_contextvars("organisation_id")
         _clear_if_nested(connection, DB_SETTING)
 
 

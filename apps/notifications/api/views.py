@@ -42,7 +42,7 @@ class PreferenceSerializer(serializers.Serializer[Any]):
     mandatory = serializers.BooleanField(read_only=True)
 
 
-class CategorySerializer(serializers.Serializer[Any]):
+class NotificationCategorySerializer(serializers.Serializer[Any]):
     key = serializers.CharField()
     description = serializers.CharField()
     channels = serializers.ListField(child=serializers.CharField())
@@ -128,7 +128,7 @@ class PreferencesView(TenantAPIView):
 class CategoryListView(TenantAPIView):
     required_permissions: ClassVar[dict[str, Any]] = {"get": None}
 
-    @extend_schema(responses={200: CategorySerializer(many=True)})
+    @extend_schema(responses={200: NotificationCategorySerializer(many=True)})
     def get(self, request: Request) -> Response:
         items = [
             {
@@ -139,7 +139,7 @@ class CategoryListView(TenantAPIView):
             }
             for c in registry.all_categories()
         ]
-        return Response(CategorySerializer(items, many=True).data)
+        return Response(NotificationCategorySerializer(items, many=True).data)
 
 
 class TemplateViewSet(

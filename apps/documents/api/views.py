@@ -14,8 +14,9 @@ from rest_framework.exceptions import NotAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from apps.access.public import AccessContext, TenantAPIMixin, holds
+from apps.access.public import AccessContext, TenantAPIMixin, TenantAPIView, holds
 from apps.identity.public import User
+from apps.organisations.public import set_logo
 from apps.subscriptions.public import ensure_within_limit
 from common.api.pagination import SmallListPagination
 from common.exceptions import NotFoundError, PermissionDeniedError
@@ -86,6 +87,46 @@ def can_view(ctx: AccessContext, file: FileObject) -> bool:
     return file.classification != FileObject.Classification.SENSITIVE or holds(
         ctx, "documents.file.view_sensitive"
     )
+
+
+class LogoInputSerializer(serializers.Serializer[Any]):
+    file = serializers.UUIDField(help_text="An uploaded PNG, JPEG or WebP image.")
+
+
+class LogoSerializer(serializers.Serializer[Any]):
+    file = serializers.UUIDField(allow_null=True)
+    url = serializers.CharField(allow_null=True, help_text="Null: show the initials instead.")
+    expires_at = serializers.DateTimeField(allow_null=True)
+
+
+class OrganisationLogoView(TenantAPIView):
+    """Upload the image with ``POST /files/`` first, then choose it here."""
+
+    required_permissions: ClassVar[dict[str, Any]] = {
+        "get": None,
+        "put": "organisations.organisation.update",
+        "delete": "organisations.organisation.update",
+    }
+
+    @extend_schema(responses={200: LogoSerializer})
+    def get(self, request: Request) -> Response:
+        return Response(LogoSerializer(services.logo_link(self.ctx.organisation)).data)
+
+    @extend_schema(request=LogoInputSerializer, responses={200: LogoSerializer})
+    def put(self, request: Request) -> Response:
+        data = LogoInputSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        file = services.get_file(data.validated_data["file"])
+        if file is None or not can_view(self.ctx, file):
+            raise NotFoundError("File not found.")
+        services.ensure_usable_as_logo(file)
+        organisation = set_logo(self.ctx.organisation, file.id, actor_id=self.ctx.user_id)
+        return Response(LogoSerializer(services.logo_link(organisation)).data)
+
+    @extend_schema(responses={204: None})
+    def delete(self, request: Request) -> Response:
+        set_logo(self.ctx.organisation, None, actor_id=self.ctx.user_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class FileViewSet(

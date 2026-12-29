@@ -1,6 +1,7 @@
 """SMS gateways behind one small interface. Select with ``SMS_BACKEND`` (dotted path)."""
 
 import json
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,6 +43,9 @@ class ConsoleSmsGateway:
     def send(self, to: str, message: str) -> str:
         self.outbox.append((to, message))
         logger.info("sms_console", to_suffix=to[-4:], length=len(message))
+        if settings.DEBUG:  # like the console email backend: codes must be readable locally
+            sys.stdout.write(f"SMS to {to}: {message}\n")
+            sys.stdout.flush()
         return f"console-{len(self.outbox)}"
 
 

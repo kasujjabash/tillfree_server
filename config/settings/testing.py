@@ -6,6 +6,7 @@ DEBUG = False
 SECRET_KEY = "testing-only-secret-key-" + "x" * 40
 JWT_SIGNING_KEYS, FIELD_ENCRYPTION_KEYS = fill_dev_keys(SECRET_KEY)
 JWT_ACTIVE_KEY_ID = "dev"
+DATA_MASTER_KEYS, LOOKUP_HASH_KEY = fill_dev_data_keys(SECRET_KEY)
 EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
 FRONTEND_URL = "https://app.test"
 STORAGE_BACKEND = "apps.documents.storage.InMemoryObjectStorage"
@@ -29,5 +30,11 @@ API_DOCS_ENABLED = True
 INSTALLED_APPS = [*INSTALLED_APPS, "tests.tenancy_app"]
 
 MIDDLEWARE = [m for m in MIDDLEWARE if not m.startswith("whitenoise.")]
+
+# The 5 s API statement timeout is right for production but too tight for creating and
+# migrating the test database on slow machines.
+DATABASES["default"]["OPTIONS"]["options"] = (
+    "-c statement_timeout=120000 -c idle_in_transaction_session_timeout=120000"
+)
 
 LOGGING = build_logging_config(json_logs=False, level="WARNING")

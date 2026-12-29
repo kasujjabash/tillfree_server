@@ -48,3 +48,16 @@ class TenantModel(UUIDPrimaryKeyModel, TimeStampedModel):
                 f"{type(self).__name__} belongs to another organisation than the active context."
             )
         super().save(*args, **kwargs)
+
+
+def assign_tenant(instance: TenantModel) -> None:
+    """Set the organisation from the active context before ``full_clean()``, so per-
+    organisation uniqueness constraints are validated (they are skipped when the
+    organisation is excluded or still empty)."""
+    if instance.organisation_id is None:
+        current = get_current_organisation_id()
+        if current is None:
+            raise TenantContextMissing(
+                f"Cannot validate {type(instance).__name__} without a tenant context."
+            )
+        instance.organisation_id = current

@@ -24,7 +24,7 @@ MFA_MAX_ATTEMPTS = 5
 
 class InvalidCredentials(BusinessRuleViolation):
     default_code = "invalid_credentials"
-    title = _("Incorrect email or password.")
+    title = _("Incorrect email, phone number or password.")
 
 
 class InvalidMFAChallenge(BusinessRuleViolation):
@@ -38,10 +38,51 @@ class LoginResult:
     mfa_token: str | None = None
 
 
-def login(
-    *, email: str, password: str, client: ClientInfo, request: HttpRequest | None = None
+def _account_email(identifier: str) -> str:
+    """The email to check the password against. A phone number counts only once verified;
+    anything unknown is returned as typed, so it fails exactly like a wrong password."""
+    if "@" in identifier:
+        return UserManager.normalize_email(identifier)
+    phone = "".join(c for c in identifier if c.isdigit() or c == "+")
+    user = User.objects.filter(phone=phone, phone_verified_at__isnull=False).first()
+    return user.email if user else (phone or identifier.lower())
+
+
+def finish_first_factor(
+    user: User, *, method: str, client: ClientInfo, persistent: bool
 ) -> LoginResult:
-    email = UserManager.normalize_email(email)
+    """Ask for the second step if the account has one, otherwise start the session."""
+    if confirmed_device(user) is None:
+        tokens = start_session(user, amr=[method], client=client, persistent=persistent)
+        return LoginResult(tokens=tokens)
+    raw, token_hash = new_opaque_token()
+    OneTimeToken.objects.create(
+        user=user,
+        purpose=OneTimeToken.Purpose.MFA_CHALLENGE,
+        token_hash=token_hash,
+        expires_at=timezone.now() + MFA_CHALLENGE_TTL,
+        data={"attempts": 0, "method": method, "persistent": persistent},
+    )
+    record(
+        "auth.login.mfa_challenged",
+        actor_id=user.id,
+        resource_type="user",
+        resource_id=user.id,
+        ip_address=client.ip_address,
+    )
+    return LoginResult(mfa_token=raw)
+
+
+def login(
+    *,
+    identifier: str,
+    password: str,
+    client: ClientInfo,
+    persistent: bool = True,
+    request: HttpRequest | None = None,
+) -> LoginResult:
+    """``identifier`` is an email address or a verified phone number."""
+    email = _account_email(identifier)
     wait = login_protection.seconds_until_allowed(email)
     if wait:
         raise RateLimitedError(
@@ -60,31 +101,12 @@ def login(
             metadata={"reason": "invalid_credentials"},
             ip_address=client.ip_address,
         )
-        raise InvalidCredentials(_("Incorrect email or password."))
+        raise InvalidCredentials(_("Incorrect email, phone number or password."))
     if not isinstance(user, User):  # pragma: no cover - only our user model exists
-        raise InvalidCredentials(_("Incorrect email or password."))
+        raise InvalidCredentials(_("Incorrect email, phone number or password."))
     login_protection.clear(email)
 
-    if confirmed_device(user) is not None:
-        raw, token_hash = new_opaque_token()
-        OneTimeToken.objects.create(
-            user=user,
-            purpose=OneTimeToken.Purpose.MFA_CHALLENGE,
-            token_hash=token_hash,
-            expires_at=timezone.now() + MFA_CHALLENGE_TTL,
-            data={"attempts": 0},
-        )
-        record(
-            "auth.login.mfa_challenged",
-            actor_id=user.id,
-            resource_type="user",
-            resource_id=user.id,
-            ip_address=client.ip_address,
-        )
-        return LoginResult(mfa_token=raw)
-
-    tokens = start_session(user, amr=["pwd"], client=client)
-    return LoginResult(tokens=tokens)
+    return finish_first_factor(user, method="pwd", client=client, persistent=persistent)
 
 
 def complete_mfa_login(
@@ -120,7 +142,10 @@ def complete_mfa_login(
         else:
             challenge.used_at = timezone.now()
             challenge.save(update_fields=["used_at"])
-            amr = ["pwd", "otp"] if method == "otp" else ["pwd", "otp", "recovery"]
-            return start_session(user, amr=amr, client=client)
+            amr = [str(challenge.data.get("method", "pwd")), "otp"]
+            if method != "otp":
+                amr.append("recovery")
+            persistent = bool(challenge.data.get("persistent", True))
+            return start_session(user, amr=amr, client=client, persistent=persistent)
     # Raised after commit so the attempt counter is kept.
     raise failure

@@ -15,6 +15,11 @@ if not JWT_SIGNING_KEYS:
     raise ImproperlyConfigured("JWT_SIGNING_KEYS must be set in production (kid:secret,...).")
 if not FIELD_ENCRYPTION_KEYS:
     raise ImproperlyConfigured("FIELD_ENCRYPTION_KEYS must be set in production (Fernet keys).")
+if not DATA_MASTER_KEYS or not LOOKUP_HASH_KEY:
+    raise ImproperlyConfigured(
+        "DATA_MASTER_KEYS (kid:key,...) and LOOKUP_HASH_KEY must be set in production; "
+        "they protect patient data."
+    )
 
 if FILE_SCANNER.endswith("NoScanner") and not env_bool("FILES_ALLOW_UNSCANNED", False):
     raise ImproperlyConfigured(

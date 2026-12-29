@@ -6,27 +6,32 @@ from typing import Any, ClassVar
 import django_filters  # type: ignore[import-untyped]  # no stubs published
 from django.db.models import QuerySet
 from django.utils.translation import gettext_lazy as _
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotAuthenticated
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle, ScopedRateThrottle, UserRateThrottle
+from rest_framework.throttling import (
+    AnonRateThrottle,
+    BaseThrottle,
+    ScopedRateThrottle,
+    UserRateThrottle,
+)
 from rest_framework.views import APIView
 
 from apps.identity.public import ClientInfo, User, token_response
-from apps.organisations.public import list_organisations
+from apps.organisations.public import get_settings, list_branches, list_organisations
 from common.api.mixins import UserScopedMixin
 from common.api.pagination import SmallListPagination
 from common.api.request import client_ip, user_agent
 from common.exceptions import NotFoundError
 
 from .. import registry, selectors
-from ..authorization import all_permissions
+from ..authorization import all_permissions, usable
 from ..models import Invitation, Membership, Role, RoleAssignment, SupportAccessGrant
-from ..services import invitations, members, onboarding, support
+from ..services import bulk_invitations, invitations, members, onboarding, setup, support
 from . import serializers as s
 from .base import IsPlatformStaff, TenantAPIMixin, TenantAPIView
 
@@ -119,6 +124,7 @@ class RoleTemplateListView(APIView):
                 "name": registry.template_name(key),
                 "description": registry.template_description(key),
                 "permissions": sorted(registry.template_permissions(key)),
+                "module": registry.template_module(key),
             }
             for key in registry.template_keys()
         ]
@@ -132,18 +138,57 @@ class MyAccessView(TenantAPIView):
     @extend_schema(responses={200: s.MyAccessSerializer})
     def get(self, request: Request) -> Response:
         ctx = self.ctx
+        branch_ids = {g.branch_id for g in ctx.grants}
+        all_branches = None in branch_ids
         body = {
+            "modules": sorted(ctx.entitlements.modules | ctx.entitlements.features),
+            "roles": selectors.assignment_summary(ctx.membership) if ctx.membership else [],
+            "branches": list_branches(
+                branch_ids=None if all_branches else {b for b in branch_ids if b}
+            ),
+            "all_branches": all_branches,
+            "onboarding_completed": get_settings(ctx.organisation_id).onboarding_completed_at
+            is not None,
             "organisation": ctx.organisation,
             "membership_id": ctx.membership.id if ctx.membership else None,
-            "permissions": sorted(all_permissions(ctx)),
+            "permissions": usable(ctx, all_permissions(ctx)),
             "grants": [
-                {"branch_id": g.branch_id, "permissions": sorted(g.permissions)} for g in ctx.grants
+                {"branch_id": g.branch_id, "permissions": usable(ctx, g.permissions)}
+                for g in ctx.grants
             ],
             "mfa_satisfied": ctx.mfa_satisfied,
             "require_mfa": ctx.require_mfa,
             "support_access": ctx.is_support,
         }
         return Response(s.MyAccessSerializer(body).data)
+
+
+# ------------------------------------------------------------------ onboarding
+class OnboardingView(TenantAPIView):
+    """Progress, the numbers on "Your workspace is ready", and suggested next steps."""
+
+    required_permissions: ClassVar[dict[str, Any]] = {"get": "organisations.organisation.update"}
+
+    @extend_schema(responses={200: s.OnboardingSerializer})
+    def get(self, request: Request) -> Response:
+        return Response(s.OnboardingSerializer(setup.status(self.ctx)).data)
+
+
+class OnboardingCompleteView(TenantAPIView):
+    required_permissions: ClassVar[dict[str, Any]] = {"post": "organisations.organisation.update"}
+
+    @extend_schema(request=None, responses={200: s.OnboardingSerializer})
+    def post(self, request: Request) -> Response:
+        return Response(s.OnboardingSerializer(setup.complete(self.ctx)).data)
+
+
+class NextStepDoneView(TenantAPIView):
+    required_permissions: ClassVar[dict[str, Any]] = {"post": "organisations.organisation.update"}
+
+    @extend_schema(request=None, responses={200: s.OnboardingSerializer})
+    def post(self, request: Request, key: str) -> Response:
+        """Tick a suggested next step."""
+        return Response(s.OnboardingSerializer(setup.tick_next_step(self.ctx, key)).data)
 
 
 # ------------------------------------------------------------------ members
@@ -290,6 +335,13 @@ class RoleAssignmentViewSet(
 
 
 # ------------------------------------------------------------------ invitations
+def _first_error(errors: Any) -> tuple[str | None, str, str]:
+    """(field, code, message) of the first problem of a row."""
+    field, details = next(iter(errors.items()))
+    detail = details[0]
+    return (None if field == "non_field_errors" else field), detail.code, str(detail)
+
+
 class InvitationViewSet(
     TenantAPIMixin,
     mixins.ListModelMixin,
@@ -305,6 +357,8 @@ class InvitationViewSet(
         "list": "access.invitation.manage",
         "retrieve": "access.invitation.manage",
         "create": "access.invitation.manage",
+        "bulk": "access.invitation.manage",
+        "bulk_csv": "access.invitation.manage",
         "resend": "access.invitation.manage",
         "revoke": "access.invitation.manage",
     }
@@ -320,11 +374,56 @@ class InvitationViewSet(
         invitation = invitations.create_invitation(
             self.ctx,
             email=v["email"],
+            full_name=v["full_name"],
             template_key=v["template_key"],
             role=v["role"],
             branch=v["branch"],
         )
         return Response(s.InvitationSerializer(invitation).data, status=status.HTTP_201_CREATED)
+
+    def get_throttles(self) -> list[BaseThrottle]:
+        if self.action in ("bulk", "bulk_csv"):  # up to 100 emails per request
+            self.throttle_scope = "invitation_bulk"
+            return [ScopedRateThrottle(), UserRateThrottle()]
+        return super().get_throttles()
+
+    def _invite_all(self, people: list[dict[str, Any]]) -> Response:
+        results = []
+        for row, person in enumerate(people, start=1):
+            error = person.pop("error", None)
+            data = s.InvitationCreateSerializer(data=person)
+            email = str(person.get("email", ""))[:254]
+            if error or not data.is_valid():
+                field, code, detail = error or _first_error(data.errors)
+                results.append(bulk_invitations.RowResult(row, email, None, code, detail, field))
+            else:
+                results.append(
+                    bulk_invitations.invite_one(self.ctx, row, dict(data.validated_data))
+                )
+        sent = sum(r.invitation is not None for r in results)
+        body = {"sent": sent, "failed": len(results) - sent, "results": results}
+        return Response(s.BulkResultSerializer(body).data)
+
+    @extend_schema(
+        request=inline_serializer(
+            "BulkInvitationRequest", {"invitations": s.InvitationCreateSerializer(many=True)}
+        ),
+        responses={200: s.BulkResultSerializer},
+    )
+    @action(detail=False, methods=["post"])
+    def bulk(self, request: Request) -> Response:
+        """Invite up to 100 people. Good rows are sent even when others fail."""
+        data = s.BulkInvitationSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        return self._invite_all([dict(p) for p in data.validated_data["invitations"]])
+
+    @extend_schema(request=s.CSVInvitationSerializer, responses={200: s.BulkResultSerializer})
+    @action(detail=False, methods=["post"], url_path="bulk-csv")
+    def bulk_csv(self, request: Request) -> Response:
+        """The same from a CSV file's text, with roles and branches by name."""
+        data = s.CSVInvitationSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        return self._invite_all(bulk_invitations.read_csv(data.validated_data["csv"]))
 
     @extend_schema(request=None, responses={200: s.InvitationSerializer})
     @action(detail=True, methods=["post"])

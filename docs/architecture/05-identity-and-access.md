@@ -4,7 +4,7 @@
 
 - Custom `User` model (`AbstractBaseUser` + `PermissionsMixin` only for Django admin compatibility), **email as login identifier** (case-insensitive: stored lower-case, enforced by a check constraint plus a unique index), optional unique phone in E.164 (validated with `phonenumbers`).
 - No username. No organisation fields on the user.
-- Password hashing: **Argon2id** (`argon2-cffi`) as the primary hasher; Django's validators plus a minimum length of 10 and a breached/common-password check.
+- Password hashing: **Argon2id** (`argon2-cffi`) as the primary hasher; Django's validators plus a minimum length of 12, upper and lower case, a number or symbol, and a breached/common-password check.
 - Email verification required before an account can accept an invitation or create an organisation. Phone verification by SMS OTP is supported but optional, because SMS costs money per message and is vulnerable to SIM-swap; it is not used as the sole factor for high-privilege accounts.
 - Verification, password-reset and invitation tokens are random 256-bit values, stored **hashed**, single-use, short-lived (reset: 30 min; verification: 48 h; invitation: 7 days).
 - Password reset and "forgot password" responses are identical whether or not the account exists. A successful reset revokes all sessions.
@@ -78,6 +78,8 @@ A test fails if any tenant view action lacks a declared permission. Permission c
 
 ### Guardrails against privilege escalation
 - **Owner and Administrator templates do not include `clinical` permissions**, and do not include `sensitive` ones beyond what their template lists. Getting clinical access requires an explicit assignment of a clinical role.
+- **One exception for Owners** (decided 2026-12-27): an Owner may give the *built-in* clinical roles without holding them, and suspend, remove or change people who hold them. It never applies to themselves, to custom roles or to Administrators. Each grant, also through an accepted invitation, is audited and emailed to all Owners.
+- **Industries and modules** are chosen per organisation (`Organisation.industries`, `Organisation.modules`; catalogue in each app's `industry.py`). `authorize()` refuses a permission whose module is off (`403 module_not_enabled`), and `/me/access/` lists only usable permissions, so the dashboard and the API always agree. Switching a module off deletes nothing.
 - A member can grant only permissions they themselves hold, and can grant roles only at branch scopes they themselves cover.
 - Granting a role that contains `sensitive` or `clinical` permissions is audited and notifies all Owners. Whether it also requires a second approver is an open decision (see roadmap).
 - The last active Owner cannot be removed or demoted.

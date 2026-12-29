@@ -1,14 +1,15 @@
 """Registration, email verification, password and profile management.
 
-Responses to "is this email registered?"-shaped requests never differ between
-existing and unknown addresses (registration, resend, forgot-password): the email
-inbox is the only place that learns the answer.
+Registration says when an email already has an account (a product decision: people should
+be told to log in instead); its rate limit slows down anyone testing addresses. Resend and
+forgot-password never differ between known and unknown addresses.
 """
 
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
+from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -22,6 +23,7 @@ from common.mail import frontend_url, queue_email
 from .. import login_protection
 from ..models import OneTimeToken, User, UserManager
 from ..tokens import hash_token, new_opaque_token
+from .phone import cancel_codes
 from .sessions import revoke_all_sessions
 
 EMAIL_VERIFICATION_TTL = timedelta(hours=48)
@@ -78,21 +80,31 @@ def _send_verification(user: User) -> None:
 # ------------------------------------------------------------------ registration
 @transaction.atomic
 def register(
-    *, email: str, password: str, full_name: str = "", ip_address: str | None = None
+    *,
+    email: str,
+    password: str,
+    full_name: str = "",
+    phone: str | None = None,
+    ip_address: str | None = None,
 ) -> None:
+    """The caller has checked that the terms were accepted."""
     email = UserManager.normalize_email(email)
-    existing = User.objects.filter(email=email).first()
-    if existing is not None:
-        # Tell the owner of the address, not the caller.
-        queue_email(
-            to=existing.email,
-            template="identity/email/already_registered",
-            context={"user": existing, "url": frontend_url("auth/sign-in")},
+    if User.objects.filter(email=email).exists():
+        raise ConflictError(
+            _("This email already has an account. Log in instead."),
+            code="email_taken",
+            field="email",
         )
-        return
     candidate = User(email=email, full_name=full_name)
     validate_password(password, user=candidate)
-    user = User.objects.create_user(email, password, full_name=full_name)
+    user = User.objects.create_user(
+        email,
+        password,
+        full_name=full_name,
+        phone=phone or None,
+        terms_accepted_at=timezone.now(),
+        terms_version=settings.TERMS_VERSION,
+    )
     record(
         "user.registered",
         actor_id=user.id,
@@ -224,6 +236,7 @@ def update_profile(user: User, changes: dict[str, Any]) -> User:
         setattr(user, field, changes[field])
     if "phone" in changed:
         user.phone_verified_at = None
+        cancel_codes(user)
     if not changed:
         return user
     user.full_clean(exclude=["password"])

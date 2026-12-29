@@ -14,12 +14,13 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from apps.audit.public import AuditEvent, record
-from apps.organisations.public import Organisation, get_organisation
+from apps.organisations.public import Organisation, get_organisation, set_workspace
 from common.db.ids import uuid7
 from common.exceptions import BusinessRuleViolation, ConflictError, NotFoundError
 from common.tenancy.context import tenant_context
 
-from .entitlements import NO_SUBSCRIPTION_LIMITS, Entitlements, validate_limits
+from . import catalogue
+from .entitlements import LIMITS, NO_SUBSCRIPTION_LIMITS, Entitlements, validate_limits
 from .models import (
     CURRENT_STATUSES,
     EntitlementOverride,
@@ -46,13 +47,19 @@ def current_subscription() -> Subscription | None:
     return Subscription.objects.select_related("plan").filter(status__in=CURRENT_STATUSES).first()
 
 
-def entitlements_for(organisation_id: UUID) -> Entitlements:
-    """Modules and limits for the organisation in context (plan + active overrides)."""
-    subscription = current_subscription()
-    if subscription is None:
-        modules: set[str] = set()
-        limits: dict[str, int | None] = dict(NO_SUBSCRIPTION_LIMITS)
-        plan_code = status = None
+def entitlements_for(organisation: Organisation) -> Entitlements:
+    """Modules and limits for the organisation in context: the plan (or everything while
+    plans are switched off), active overrides, then what the organisation chose to use."""
+    modules: set[str]
+    limits: dict[str, int | None]
+    plan_code: str | None = None
+    status: str | None = None
+    subscription = current_subscription() if settings.PLANS_ENABLED else None
+    if not settings.PLANS_ENABLED:
+        modules = set(Module.objects.filter(is_active=True).values_list("code", flat=True))
+        limits = dict.fromkeys(LIMITS)
+    elif subscription is None:
+        modules, limits = set(), dict(NO_SUBSCRIPTION_LIMITS)
     else:
         plan = subscription.plan
         modules = set(
@@ -69,8 +76,11 @@ def entitlements_for(organisation_id: UUID) -> Entitlements:
             (modules.add if override.enabled else modules.discard)(override.module_id)
         limits.update(override.limits)
         applied.append(str(override.id))
+    features = catalogue.active_features(organisation.industries, organisation.modules)
     return Entitlements(
-        modules=frozenset(modules),
+        modules=catalogue.narrow(modules, organisation.industries, features),
+        features=features,
+        plan_modules=frozenset(modules),
         limits=limits,
         plan_code=plan_code,
         status=status,
@@ -92,9 +102,79 @@ def list_invoices() -> Any:
     )
 
 
+# ------------------------------------------------------------------ industries and modules
+def _check_industries(keys: list[str], entitlements: Entitlements) -> None:
+    known = {i.key: i for i in catalogue.industries()}
+    if not keys:
+        raise BusinessRuleViolation(
+            _("Choose at least one industry."), code="industry_required", field="industries"
+        )
+    for key in keys:
+        industry = known.get(key)
+        if industry is None:
+            raise BusinessRuleViolation(
+                _("Unknown industry."), code="unknown_industry", field="industries"
+            )
+        if not industry.available:
+            raise BusinessRuleViolation(
+                _("This industry is not available yet."),
+                code="industry_not_available",
+                field="industries",
+            )
+        if industry.module not in entitlements.plan_modules:
+            raise BusinessRuleViolation(
+                _("Your plan does not include this industry."),
+                code="industry_not_in_plan",
+                field="industries",
+            )
+
+
+def _check_modules(codes: list[str], industry_keys: list[str]) -> None:
+    offered = {m.code: m for i in catalogue.chosen(industry_keys) for m in i.modules}
+    if set(codes) - offered.keys():
+        raise BusinessRuleViolation(
+            _("A module does not belong to the chosen industries."),
+            code="unknown_module",
+            field="modules",
+        )
+    missing = [m.name for m in offered.values() if m.required and m.code not in codes]
+    if missing:
+        raise BusinessRuleViolation(
+            _("%(names)s is required.") % {"names": ", ".join(missing)},
+            code="module_required",
+            field="modules",
+        )
+
+
+def choose_modules(
+    organisation: Organisation,
+    entitlements: Entitlements,
+    *,
+    industries: list[str] | None = None,
+    modules: list[str] | None = None,
+    actor_id: UUID,
+) -> Organisation:
+    """Change the industries, the modules or both. A newly chosen industry starts with its
+    default modules. Switching something off hides it and refuses its API; no data is
+    deleted, so switching it on again brings everything back."""
+    before = organisation.industries
+    keys = sorted(set(before if industries is None else industries))
+    _check_industries(keys, entitlements)
+    if modules is None:
+        added = catalogue.chosen(set(keys) - set(before))
+        modules = [*organisation.modules, *(m.code for i in added for m in i.modules if m.default)]
+        codes = catalogue.active_features(keys, modules)
+    else:
+        _check_modules(modules, keys)
+        codes = frozenset(modules)
+    return set_workspace(organisation, industries=keys, modules=sorted(codes), actor_id=actor_id)
+
+
 # ------------------------------------------------------------------ lifecycle
-def start_trial(organisation: Organisation) -> Subscription:
+def start_trial(organisation: Organisation) -> Subscription | None:
     """Called when an organisation is created (inside its tenant context)."""
+    if not settings.PLANS_ENABLED:
+        return None
     plan = Plan.objects.filter(code=settings.DEFAULT_PLAN_CODE, is_active=True).first()
     if plan is None:
         raise BusinessRuleViolation(_("No default plan is configured."), code="no_default_plan")

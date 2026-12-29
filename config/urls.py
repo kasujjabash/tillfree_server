@@ -5,11 +5,17 @@ from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
 from apps.access.api import urls as access_urls
 from apps.audit.api import urls as audit_urls
+from apps.billing.api import urls as billing_urls
+from apps.customers.api import urls as customer_urls
 from apps.documents.api import urls as document_urls
+from apps.finance.api import urls as finance_urls
+from apps.healthcare.api import urls as healthcare_urls
 from apps.identity.api import urls as identity_urls
+from apps.inventory.api import urls as inventory_urls
 from apps.localisation.api import urls as localisation_urls
 from apps.notifications.api import urls as notification_urls
 from apps.organisations.api import urls as organisation_urls
+from apps.people.api import urls as people_urls
 from apps.subscriptions.api import urls as subscription_urls
 from common.health import views as health
 
@@ -24,6 +30,12 @@ api_v1: list[URLPattern | URLResolver] = [
     path("", include(subscription_urls.urlpatterns)),
     path("", include(notification_urls.urlpatterns)),
     path("", include(document_urls.urlpatterns)),
+    path("", include(people_urls.urlpatterns)),
+    path("", include(customer_urls.urlpatterns)),
+    path("", include(inventory_urls.urlpatterns)),
+    path("", include(billing_urls.urlpatterns)),
+    path("", include(finance_urls.urlpatterns)),
+    path("", include(healthcare_urls.urlpatterns)),
 ]
 
 urlpatterns: list[URLPattern | URLResolver] = [

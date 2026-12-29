@@ -48,7 +48,7 @@ Malware scanning (e.g. ClamAV in a worker container) is an open decision on cost
 - **Emails never break a committed request.** They are queued after commit with `robust=True`; a broker outage is logged and alerted, and the user's action still succeeds.
 - **Tracebacks in logs never include local variables** (structlog's default would), so secrets in a crashing function cannot reach log storage.
 - **Owners cannot lock everyone out:** enabling "require two-step verification" for an organisation is refused unless the person enabling it is signed in with two-step verification.
-- **Account enumeration is avoided** on registration, resend-verification, forgot-password and email-change: responses are identical whether or not the address exists; only the inbox learns the difference.
+- **Account enumeration is avoided** on resend-verification, forgot-password and email-change: responses are identical whether or not the address exists. **Registration is the exception** (product decision, 2026-12-27): it answers `409 email_taken` so people are told to log in instead. The registration rate limit (10 per hour per IP) slows down anyone testing addresses.
 
 ## 4b. Decisions made while implementing Phase 3
 
@@ -56,6 +56,25 @@ Malware scanning (e.g. ClamAV in a worker container) is an open decision on cost
 - **Notification wording** written by organisations supports `{{ placeholder }}` substitution only, validated against each category's declared variables, so a template cannot read anything it was not given.
 - **SMS** goes only to verified phone numbers and never carries "sensitive" categories (lock screens and shared phones). Delivery errors store the error class only, never provider text that may echo numbers or content.
 - **Modules fail closed:** a permission belonging to a module the organisation is not entitled to is refused, including modules added in future.
+
+## 4c. Decisions made while implementing Phase 4
+
+- **Stock cannot go negative or be sold expired.** FEFO allocation locks the batches it takes (`SELECT … FOR UPDATE`), skips expired batches and fails with `409 insufficient_stock`. Stock movements are append-only at the database level.
+- **No double charges.** Sales carry a client-generated `client_reference`; payments accept an `Idempotency-Key`. A retry returns the original record.
+- **Mobile money is confirmed, not trusted.** The MTN callback URL only triggers a status check against MTN; it cannot mark a payment paid. Provider credentials are encrypted and never returned.
+- **Staff personal details** are encrypted at rest and need `people.staff.view_personal`, which Owners hold but Administrators and standard roles do not.
+- **CSV exports neutralise formulas** (cells starting with `=`, `+`, `-`, `@`) so a product name cannot run in a spreadsheet. Exports are files in documents, with the same short-lived download links.
+- **Exact numbers in JSON:** decimals are rendered as strings, never floats.
+- **Tenant context and commits:** `tenant_context` clears its marker before the transaction commits, so after-commit work (events, emails) must open its own context and fails loudly instead of reading an expired database setting.
+
+## 4d. Decisions made while implementing healthcare
+
+- **Who sees a patient:** `healthcare.patient.view` covers only patients on your care team list or booked with you (until a day after the appointment ends); `view_all` covers a branch. Anyone else gets 404. Owners, Administrators and platform support hold neither. All of these permissions need two-step verification.
+- **Encryption** is per organisation ([ADR-0008](adr/0008-patient-data-encryption.md)). HIV, mental health and reproductive health flags have their own endpoint and permissions and never appear in the patient record.
+- **Every response showing a patient** writes the access log in the same transaction, so nothing is shown unlogged. The database refuses changes to the log.
+- **No patient data in URLs:** search is a `POST` body, and page cursors hold only ids and times. Responses are `Cache-Control: private, no-store`.
+- **Notifications** say when and where, never who or why. Audit events hold field names, never values.
+- **Consent** is required to register, and a withdrawn consent blocks new bookings but never access to the existing record.
 
 ## 5. Threat model
 

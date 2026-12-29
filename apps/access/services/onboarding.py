@@ -26,6 +26,10 @@ CREATE_FIELDS = (
     "base_currency",
     "default_timezone",
     "default_locale",
+    "organisation_type",
+    "size",
+    "contact_email",
+    "contact_phone",
 )
 
 

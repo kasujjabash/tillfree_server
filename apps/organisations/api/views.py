@@ -9,6 +9,7 @@ from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, status, viewsets
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.access.public import (
     AnyBranch,
@@ -17,12 +18,12 @@ from apps.access.public import (
     authorize,
     permitted_branch_ids,
 )
-from apps.subscriptions.public import ensure_within_limit
+from apps.subscriptions.public import ensure_within_limit, organisation_types
 from common.api.pagination import SmallListPagination
 from common.exceptions import PermissionDeniedError
 
 from .. import services
-from ..models import Branch, Department
+from ..models import Branch, Department, Organisation
 from . import serializers as s
 
 UUID_LOOKUP = r"[0-9a-f-]{36}"
@@ -38,6 +39,16 @@ class DepartmentFilter(django_filters.FilterSet):
     # Plain UUID filters: the result set is already limited to the organisation.
     branch = django_filters.UUIDFilter(field_name="branch_id")
     parent = django_filters.UUIDFilter(field_name="parent_id")
+
+
+class OrganisationOptionsView(APIView):
+    """Choices for the "Tell us about your organisation" form."""
+
+    @extend_schema(responses={200: s.OrganisationOptionsSerializer})
+    def get(self, request: Request) -> Response:
+        sizes = [{"key": key, "name": name} for key, name in Organisation.Size.choices]
+        body = {"types": organisation_types(), "sizes": sizes}
+        return Response(s.OrganisationOptionsSerializer(body).data)
 
 
 class CurrentOrganisationView(TenantAPIView):

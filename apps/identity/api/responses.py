@@ -37,7 +37,8 @@ def token_response(
         response.set_cookie(
             settings.REFRESH_COOKIE_NAME,
             tokens.refresh_token,
-            expires=tokens.refresh_token_expires_at,
+            # No expiry = a session cookie, gone when the browser closes.
+            expires=tokens.refresh_token_expires_at if tokens.persistent else None,
             path=settings.REFRESH_COOKIE_PATH,
             secure=settings.REFRESH_COOKIE_SECURE,
             httponly=True,

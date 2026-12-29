@@ -133,7 +133,7 @@ def test_completing_before_uploading_is_refused(new_org, client_for):
     assert response.status_code == 400 and response.json()["code"] == "upload_not_found"
 
 
-def test_storage_quota_is_enforced(new_org, client_for):
+def test_storage_quota_is_enforced(plans_on, new_org, client_for):
     org, owner = new_org()
     with tenant_context(org.id):
         from apps.subscriptions.models import Plan

@@ -44,12 +44,20 @@ def test_register_then_verify_email(api, django_capture_on_commit_callbacks):
     with django_capture_on_commit_callbacks(execute=True):
         response = api.post(
             "/api/v1/auth/register/",
-            {"email": "New@Example.com", "password": PASSWORD, "full_name": "Amina N"},
+            {
+                "email": "New@Example.com",
+                "password": PASSWORD,
+                "full_name": "Amina N",
+                "phone": "+256712345678",
+                "accept_terms": True,
+            },
             format="json",
         )
     assert response.status_code == 202
     user = User.objects.get(email="new@example.com")
     assert user.email_verified_at is None
+    assert user.phone == "+256712345678" and user.phone_verified_at is None
+    assert user.terms_accepted_at is not None and user.terms_version
     assert len(mail.outbox) == 1 and "Verify" in mail.outbox[0].subject
 
     token = _token_from_email(mail.outbox[0])
@@ -63,24 +71,24 @@ def test_register_then_verify_email(api, django_capture_on_commit_callbacks):
     assert again.status_code == 400 and again.json()["code"] == "invalid_token"
 
 
-def test_register_existing_email_gives_same_response_and_tells_the_owner(
-    api, make_user, django_capture_on_commit_callbacks
-):
+def test_register_existing_email_says_so(api, make_user):
     make_user("taken@example.com")
-    with django_capture_on_commit_callbacks(execute=True):
-        response = api.post(
-            "/api/v1/auth/register/",
-            {"email": "TAKEN@example.com", "password": PASSWORD},
-            format="json",
-        )
-    assert response.status_code == 202  # same as a new address: no account enumeration
+    response = api.post(
+        "/api/v1/auth/register/",
+        {"email": "TAKEN@example.com", "password": PASSWORD, "accept_terms": True},
+        format="json",
+    )
+    assert response.status_code == 409 and response.json()["code"] == "email_taken"
+    assert "Log in instead" in str(response.json()["errors"])
     assert User.objects.filter(email="taken@example.com").count() == 1
-    assert "already" in mail.outbox[0].subject.lower() or "tried" in mail.outbox[0].subject.lower()
+    assert not mail.outbox
 
 
 def test_register_rejects_weak_password(api):
     response = api.post(
-        "/api/v1/auth/register/", {"email": "w@example.com", "password": "password"}, format="json"
+        "/api/v1/auth/register/",
+        {"email": "w@example.com", "password": "password", "accept_terms": True},
+        format="json",
     )
     assert response.status_code == 400
     assert response.json()["code"] == "validation_error"
@@ -488,7 +496,7 @@ def test_queue_outage_does_not_fail_an_already_committed_request(
     with django_capture_on_commit_callbacks(execute=True):
         response = api.post(
             "/api/v1/auth/register/",
-            {"email": "q@example.com", "password": PASSWORD},
+            {"email": "q@example.com", "password": PASSWORD, "accept_terms": True},
             format="json",
         )
     assert response.status_code == 202

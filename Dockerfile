@@ -35,6 +35,8 @@ RUN DJANGO_SETTINGS_MODULE=config.settings.production \
     DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(64))')" \
     JWT_SIGNING_KEYS="build:$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
     FIELD_ENCRYPTION_KEYS="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" \
+    DATA_MASTER_KEYS="build:$(python -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')" \
+    LOOKUP_HASH_KEY="$(python -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')" \
     DJANGO_ALLOWED_HOSTS=build.invalid \
     python manage.py collectstatic --noinput -v0
 USER app

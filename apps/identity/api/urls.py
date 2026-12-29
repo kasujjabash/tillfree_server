@@ -7,6 +7,7 @@ auth_urlpatterns = [
     path("verify-email/", views.VerifyEmailView.as_view(), name="auth-verify-email"),
     path("verify-email/resend/", views.ResendVerificationView.as_view(), name="auth-verify-resend"),
     path("login/", views.LoginView.as_view(), name="auth-login"),
+    path("google/", views.GoogleView.as_view(), name="auth-google"),
     path("mfa/verify/", views.MFAVerifyView.as_view(), name="auth-mfa-verify"),
     path("token/refresh/", views.RefreshView.as_view(), name="auth-refresh"),
     path("logout/", views.LogoutView.as_view(), name="auth-logout"),
@@ -24,6 +25,8 @@ auth_urlpatterns = [
 
 me_urlpatterns = [
     path("", views.MeView.as_view(), name="me"),
+    path("phone/send-code/", views.PhoneCodeView.as_view(), name="me-phone-send-code"),
+    path("phone/verify/", views.PhoneVerifyView.as_view(), name="me-phone-verify"),
     path("sessions/", views.SessionListView.as_view(), name="me-sessions"),
     path("sessions/<uuid:session_id>/", views.SessionDetailView.as_view(), name="me-session"),
 ]

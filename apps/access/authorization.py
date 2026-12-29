@@ -19,7 +19,7 @@ from apps.identity.public import User
 from apps.organisations.public import Organisation
 from apps.subscriptions.public import Entitlements
 from common.exceptions import PermissionDeniedError
-from common.permissions import Sensitivity
+from common.permissions import PermissionDef, Sensitivity
 
 from . import registry
 from .models import Membership, SupportAccessGrant
@@ -39,6 +39,7 @@ class ModuleNotEnabled(PermissionDeniedError):
 class Grant:
     permissions: frozenset[str]
     branch_id: UUID | None  # None = every branch
+    template_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,10 @@ class AccessContext:
     @property
     def mfa_satisfied(self) -> bool:
         return "otp" in self.amr
+
+    @property
+    def is_owner(self) -> bool:
+        return any(g.template_key == registry.OWNER for g in self.grants)
 
     @property
     def is_support(self) -> bool:
@@ -105,13 +110,25 @@ def permitted_branch_ids(ctx: AccessContext, code: str) -> set[UUID] | None:
     return {g.branch_id for g in ctx.grants if g.branch_id and code in g.permissions}
 
 
+def _is_switched_on(ctx: AccessContext, permission: PermissionDef) -> bool:
+    entitlements = ctx.entitlements
+    return entitlements.has_module(permission.module) and entitlements.has_feature(
+        permission.feature
+    )
+
+
+def usable(ctx: AccessContext, codes: Iterable[str]) -> list[str]:
+    """The codes whose module the organisation has switched on (what a dashboard shows)."""
+    return sorted(c for c in codes if _is_switched_on(ctx, registry.get_permission(c)))
+
+
 def _precheck(ctx: AccessContext, code: str) -> None:
     permission = registry.get_permission(code)
     if (
         ctx.require_mfa or permission.sensitivity == Sensitivity.CLINICAL
     ) and not ctx.mfa_satisfied:
         raise MFARequired(_("Two-step verification is required for this action."))
-    if not ctx.entitlements.has_module(permission.module):
+    if not _is_switched_on(ctx, permission):
         raise ModuleNotEnabled(_("This module is not enabled for the organisation."))
 
 
@@ -151,3 +168,46 @@ def ensure_can_grant(ctx: AccessContext, codes: Iterable[str], *, branch_id: UUI
         raise PermissionDeniedError(
             _("You cannot grant permissions you do not hold yourself."), code="cannot_grant"
         )
+
+
+def _is_clinical(code: str) -> bool:
+    return registry.get_permission(code).sensitivity == Sensitivity.CLINICAL
+
+
+def ensure_can_grant_template(
+    ctx: AccessContext, template_key: str, *, branch_id: UUID | None, to_self: bool = False
+) -> None:
+    """Like ``ensure_can_grant``, with one exception: an Owner may hand out the built-in
+    clinical roles without holding them (someone has to appoint the first clinician). It
+    never applies to themselves or to custom roles, and every Owner is told by email."""
+    module = registry.template_module(template_key)
+    if not ctx.entitlements.has_module(module):
+        raise ModuleNotEnabled(_("This role belongs to a module that is not enabled."))
+    _ensure_template_in_reach(ctx, template_key, branch_id=branch_id, to_self=to_self)
+
+
+def ensure_can_revoke_template(
+    ctx: AccessContext, template_key: str, *, branch_id: UUID | None
+) -> None:
+    """The same rule for taking a role away, also when its module was switched off."""
+    _ensure_template_in_reach(ctx, template_key, branch_id=branch_id, to_self=False)
+
+
+def _ensure_template_in_reach(
+    ctx: AccessContext, template_key: str, *, branch_id: UUID | None, to_self: bool
+) -> None:
+    codes = registry.template_permissions(template_key)
+    if ctx.is_owner and not to_self:
+        codes = frozenset(c for c in codes if not _is_clinical(c))
+    ensure_can_grant(ctx, codes, branch_id=branch_id)
+
+
+def can_manage(ctx: AccessContext, grants: Iterable[Grant]) -> bool:
+    """You may manage members whose permissions are a subset of yours. An Owner may also
+    manage holders of the built-in clinical roles, which they can hand out."""
+    held = all_permissions(ctx)
+    return all(
+        code in held or (ctx.is_owner and grant.template_key is not None and _is_clinical(code))
+        for grant in grants
+        for code in grant.permissions
+    )

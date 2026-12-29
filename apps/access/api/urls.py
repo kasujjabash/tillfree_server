@@ -12,6 +12,17 @@ router.register("support-grants", views.SupportGrantViewSet, basename="support-g
 
 urlpatterns: list[URLPattern | URLResolver] = [
     path("organisations/", views.OrganisationCreateView.as_view(), name="organisation-create"),
+    path("organisations/current/onboarding/", views.OnboardingView.as_view(), name="onboarding"),
+    path(
+        "organisations/current/onboarding/complete/",
+        views.OnboardingCompleteView.as_view(),
+        name="onboarding-complete",
+    ),
+    path(
+        "organisations/current/onboarding/next-steps/<slug:key>/done/",
+        views.NextStepDoneView.as_view(),
+        name="onboarding-next-step-done",
+    ),
     path("me/memberships/", views.MyMembershipsView.as_view(), name="me-memberships"),
     path("me/access/", views.MyAccessView.as_view(), name="me-access"),
     path("permissions/", views.PermissionListView.as_view(), name="permission-list"),

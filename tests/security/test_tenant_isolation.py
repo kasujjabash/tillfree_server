@@ -187,3 +187,35 @@ def test_unscoped_manager_is_used_only_in_allowlisted_modules():
         and str(path.relative_to(ROOT)) not in UNSCOPED_ALLOWLIST
     ]
     assert offenders == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_on_commit_work_sees_tenant_data_after_a_tenant_transaction(org_a):
+    """Regression: after-commit callbacks (event relay in eager/dev mode) once inherited
+    the tenant marker without its database setting and silently saw no rows."""
+    seen: list[int] = []
+
+    def after_commit() -> None:
+        with tenant_context(org_a.id):
+            seen.append(Widget.objects.count())
+
+    with tenant_context(org_a.id):
+        Widget.objects.create(name="committed")
+        transaction.on_commit(after_commit)
+    assert seen == [1]
+    assert get_current_organisation_id() is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_on_commit_work_without_context_fails_loudly(org_a):
+    errors: list[Exception] = []
+
+    def after_commit() -> None:
+        try:
+            Widget.objects.count()
+        except TenantContextMissing as exc:
+            errors.append(exc)
+
+    with tenant_context(org_a.id):
+        transaction.on_commit(after_commit)
+    assert len(errors) == 1  # never silently empty

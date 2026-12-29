@@ -23,3 +23,15 @@ class TenantRelatedField(serializers.PrimaryKeyRelatedField):
 
     def get_queryset(self) -> models.QuerySet[Any]:
         return self.model._default_manager.all()
+
+
+def money_field(**kwargs: Any) -> serializers.DecimalField:
+    """Money amounts in the API: exact strings with 4 decimal places (never floats)."""
+    kwargs.setdefault("coerce_to_string", True)
+    return serializers.DecimalField(max_digits=19, decimal_places=4, **kwargs)
+
+
+def quantity_input(**kwargs: Any) -> serializers.DecimalField:
+    """Quantities of goods: up to 3 decimal places (kg, litres...)."""
+    kwargs.setdefault("coerce_to_string", True)
+    return serializers.DecimalField(max_digits=14, decimal_places=3, **kwargs)

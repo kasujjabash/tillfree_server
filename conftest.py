@@ -9,10 +9,11 @@ from rest_framework.test import APIClient
 
 from apps.access.models import Membership, PlatformStaff, RoleAssignment
 from apps.access.services.onboarding import create_organisation
-from apps.identity.crypto import encrypt
 from apps.identity.models import TOTPDevice, User
 from apps.identity.services.sessions import ClientInfo, start_session
 from apps.organisations.models import Organisation
+from apps.subscriptions import catalogue
+from common.crypto import encrypt
 from common.tenancy.context import tenant_context
 
 PASSWORD = "Correct-Horse-Battery-9"  # noqa: S105 - test fixture
@@ -91,6 +92,19 @@ def new_org(make_user) -> Callable[..., tuple[Organisation, User]]:
         return create_organisation(owner, {"name": name, **ORG_DATA}), owner
 
     return make
+
+
+@pytest.fixture
+def plans_on(settings) -> None:
+    """Plans are switched off while Tillfree is being built; these tests need them."""
+    settings.PLANS_ENABLED = True
+
+
+def run_industry(org: Organisation, key: str = "healthcare") -> None:
+    """Choose an industry with all of its modules."""
+    org.industries = [key]
+    org.modules = [m.code for i in catalogue.chosen([key]) for m in i.modules]
+    org.save(update_fields=["industries", "modules"])
 
 
 @pytest.fixture

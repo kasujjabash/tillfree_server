@@ -21,6 +21,7 @@ from common.permissions import PermissionDef, RoleTemplateDef, Sensitivity
 
 _permissions: dict[str, PermissionDef] = {}
 _templates: dict[str, RoleTemplateDef] = {}
+_template_modules: dict[str, str] = {}
 
 OWNER = "owner"
 ADMINISTRATOR = "administrator"
@@ -31,6 +32,7 @@ def load() -> None:
     """Called once from AccessConfig.ready()."""
     _permissions.clear()
     _templates.clear()
+    _template_modules.clear()
     for config in apps.get_app_configs():
         try:
             module = import_module(f"{config.name}.permissions")
@@ -50,6 +52,7 @@ def load() -> None:
             if template.key in _templates or template.key in BUILTIN_TEMPLATE_KEYS:
                 raise ImproperlyConfigured(f"Role template {template.key} is declared twice.")
             _templates[template.key] = template
+            _template_modules[template.key] = config.label
     for template in _templates.values():
         unknown = set(template.permissions) - _permissions.keys()
         if unknown:
@@ -85,6 +88,11 @@ def template_name(key: str) -> str:
     if key == ADMINISTRATOR:
         return "Administrator"
     return _templates[key].name
+
+
+def template_module(key: str) -> str:
+    """The app that offers the template; it is usable while that module is on."""
+    return _template_modules.get(key, "access")
 
 
 def template_description(key: str) -> str:

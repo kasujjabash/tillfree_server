@@ -1,4 +1,4 @@
-# 04 — Initial Data Model (Phases 1–3)
+# 04 — Initial Data Model (Phases 1–4)
 
 Industry and shared-operations tables (inventory, sales, patients) are designed in their own phases. This diagram covers the platform foundation only.
 
@@ -308,6 +308,36 @@ Not shown: `OUTBOX_EVENT` (events app), `IDEMPOTENCY_RECORD` (common API), `USAG
 | NotificationTemplate, NotificationPreference, Notification, NotificationDelivery | Tenant | Yes | `Notification.dedupe_key` makes event-driven notifications idempotent. |
 | FileObject (`documents_file`) | Tenant | Yes | Bytes live in object storage under `org/<organisation id>/files/<file id>`. |
 | OutboxEvent, ProcessedEvent | Internal | No | Identifiers only; see ADR-0007. |
+
+### Phase 4 tables
+
+| Table | Category | RLS | Notes |
+|-------|----------|-----|-------|
+| NumberSequence | Tenant | Yes | Gap-free document numbers per key and period (`INV-2026-000001`), taken under a row lock. |
+| StaffProfile | Tenant | Yes | One per membership; personal fields encrypted with Fernet. |
+| Customer | Tenant | Yes | Phone unique per organisation when present. |
+| Category, Product, Supplier | Tenant | Yes | Product kinds: stock item or service; optional expiry tracking and reorder level. |
+| StockBatch | Tenant | Yes | Quantity on hand per branch, batch number, expiry and unit cost. |
+| StockMovement | Tenant | Yes (append-only) | SELECT and INSERT policies only: every change to stock is a new row with its reason and reference. |
+| PurchaseOrder, PurchaseOrderLine | Tenant | Yes | Draft → ordered → partly received → received / cancelled. |
+| BillingSettings, PaymentProviderAccount | Tenant | Yes | Provider credentials encrypted, never returned by the API. |
+| Invoice, InvoiceLine | Tenant | Yes | `client_reference` unique per organisation makes offline/retried sales idempotent; each line records the cost of the stock it consumed. |
+| Payment, Refund | Tenant | Yes | `idempotency_key` unique per organisation; mobile-money payments stay pending until the provider confirms. |
+| DailySales, DailyPayments | Tenant | Yes | Per branch, local date and currency; maintained from billing events and rebuildable from invoices. |
+| ReportExport | Tenant | Yes | Export request, status and the resulting file. |
+
+### Healthcare tables
+
+| Table | Category | RLS | Notes |
+|-------|----------|-----|-------|
+| DataKey (`encryption_datakey`) | Tenant | Yes | Wrapped by the master key; one active per organisation. |
+| Patient | Tenant, clinical | Yes | Name, sex and birth details readable; everything else encrypted. `phone_index` and `nin_index` are keyed hashes. NIN unique per organisation. |
+| ConsentForm, Consent | Tenant, clinical | Yes (append-only) | Versioned wording; each decision is a new row and the latest applies. |
+| CareAssignment | Tenant, clinical | Yes | Lets one member see one patient until `active_until`. |
+| PatientAccessLog | Tenant, clinical | Yes (append-only) | One row per patient per response, including lists. |
+| Appointment | Tenant, clinical | Yes | Reason encrypted. Overlaps prevented under row locks on patient and staff. |
+
+Money columns are `NUMERIC(19,4)` with a currency code; quantities are `NUMERIC(14,3)`.
 
 ## 3. Conventions
 

@@ -3,10 +3,13 @@ from typing import Any
 from rest_framework import serializers
 
 from apps.organisations.public import Branch, Department, Organisation
+from apps.subscriptions.public import validate_organisation_type
 from common.api.fields import TenantRelatedField
+from common.validators import validate_e164_phone
 
 from .. import registry, selectors
 from ..models import Invitation, Membership, Role, RoleAssignment, SupportAccessGrant
+from ..services.bulk_invitations import MAX_ROWS, RowResult
 
 
 class OrganisationCreateSerializer(serializers.Serializer[Any]):
@@ -22,12 +25,26 @@ class OrganisationCreateSerializer(serializers.Serializer[Any]):
     default_locale = serializers.CharField(
         max_length=35, required=False, help_text="BCP 47; defaults to the country's first language"
     )
+    organisation_type = serializers.CharField(
+        max_length=60, required=False, allow_blank=True, help_text="A key from organisation-options"
+    )
+    size = serializers.ChoiceField(
+        choices=Organisation.Size.choices, required=False, allow_blank=True
+    )
+    contact_email = serializers.EmailField(max_length=254, required=False, allow_blank=True)
+    contact_phone = serializers.CharField(
+        max_length=16, required=False, allow_blank=True, validators=[validate_e164_phone]
+    )
+
+    def validate_organisation_type(self, value: str) -> str:
+        validate_organisation_type(value)
+        return value
 
 
 class OrganisationSummarySerializer(serializers.ModelSerializer[Organisation]):
     class Meta:
         model = Organisation
-        fields = ("id", "name", "slug", "status")
+        fields = ("id", "name", "slug", "status", "country_code", "industries")
 
 
 class MyMembershipSerializer(serializers.ModelSerializer[Membership]):
@@ -50,6 +67,7 @@ class RoleTemplateSerializer(serializers.Serializer[Any]):
     name = serializers.CharField()
     description = serializers.CharField()
     permissions = serializers.ListField(child=serializers.CharField())
+    module = serializers.CharField(help_text="Can be given while this module is on.")
 
 
 class GrantSerializer(serializers.Serializer[Any]):
@@ -57,11 +75,37 @@ class GrantSerializer(serializers.Serializer[Any]):
     permissions = serializers.ListField(child=serializers.CharField())
 
 
+class MyRoleSerializer(serializers.Serializer[Any]):
+    id = serializers.UUIDField()
+    template_key = serializers.CharField(allow_null=True)
+    role_id = serializers.UUIDField(allow_null=True)
+    role_name = serializers.CharField()
+    branch_id = serializers.UUIDField(allow_null=True)
+
+
+class MyBranchSerializer(serializers.ModelSerializer[Branch]):
+    class Meta:
+        model = Branch
+        fields = ("id", "name", "code", "country_code", "timezone", "is_main", "is_active")
+
+
 class MyAccessSerializer(serializers.Serializer[Any]):
-    """What the signed-in user may do in the current organisation (drives the UI)."""
+    """What the signed-in user may do in the current organisation (drives the UI).
+
+    Build the dashboard from this: ``organisation.industries`` picks the experience,
+    ``modules`` the sections it has, ``permissions`` what this person may do in them.
+    Permissions of modules that are switched off are left out.
+    """
 
     organisation = OrganisationSummarySerializer()
     membership_id = serializers.UUIDField(allow_null=True)
+    modules = serializers.ListField(
+        child=serializers.CharField(), help_text='e.g. "people", "healthcare.appointments"'
+    )
+    roles = MyRoleSerializer(many=True)
+    branches = MyBranchSerializer(many=True)
+    all_branches = serializers.BooleanField(help_text="At least one role covers every branch.")
+    onboarding_completed = serializers.BooleanField()
     permissions = serializers.ListField(child=serializers.CharField())
     grants = GrantSerializer(many=True)
     mfa_satisfied = serializers.BooleanField()
@@ -153,6 +197,7 @@ class InvitationSerializer(serializers.ModelSerializer[Invitation]):
         fields = (
             "id",
             "email",
+            "full_name",
             "template_key",
             "role",
             "role_name",
@@ -173,6 +218,72 @@ class InvitationSerializer(serializers.ModelSerializer[Invitation]):
 
 class InvitationCreateSerializer(RoleSpecSerializer):
     email = serializers.EmailField(max_length=254)
+    full_name = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+
+
+class BulkInvitationSerializer(serializers.Serializer[Any]):
+    """The people exactly as typed: a mistake in one row is reported on that row."""
+
+    invitations = serializers.ListField(
+        child=serializers.DictField(), min_length=1, max_length=MAX_ROWS
+    )
+
+
+class CSVInvitationSerializer(serializers.Serializer[Any]):
+    csv = serializers.CharField(
+        max_length=100_000,
+        help_text="The file's text. Columns: name, email, role, branch (optional).",
+    )
+
+
+class InvitationRowSerializer(serializers.Serializer[Any]):
+    row = serializers.IntegerField(help_text="1 is the first person.")
+    email = serializers.CharField()
+    sent = serializers.SerializerMethodField()
+    invitation = InvitationSerializer(allow_null=True)
+    code = serializers.CharField(help_text="Empty when sent.")
+    detail = serializers.CharField()
+    field = serializers.CharField(allow_null=True)
+
+    def get_sent(self, obj: RowResult) -> bool:
+        return obj.invitation is not None
+
+
+class BulkResultSerializer(serializers.Serializer[Any]):
+    sent = serializers.IntegerField()
+    failed = serializers.IntegerField()
+    results = InvitationRowSerializer(many=True)
+
+
+class OnboardingStepSerializer(serializers.Serializer[Any]):
+    key = serializers.CharField()
+    done = serializers.BooleanField()
+    optional = serializers.BooleanField()
+
+
+class NextStepSerializer(serializers.Serializer[Any]):
+    key = serializers.CharField()
+    title = serializers.CharField()
+    built = serializers.BooleanField(help_text="False: the feature is not available yet.")
+    done = serializers.BooleanField()
+
+
+class OnboardingSummarySerializer(serializers.Serializer[Any]):
+    organisation_name = serializers.CharField()
+    industries = serializers.ListField(child=serializers.CharField())
+    branches = serializers.IntegerField()
+    departments = serializers.IntegerField()
+    modules = serializers.IntegerField()
+    invitations_sent = serializers.IntegerField()
+    members = serializers.IntegerField()
+
+
+class OnboardingSerializer(serializers.Serializer[Any]):
+    completed_at = serializers.DateTimeField(allow_null=True)
+    current_step = serializers.CharField(allow_null=True, help_text="Resume here.")
+    steps = OnboardingStepSerializer(many=True)
+    summary = OnboardingSummarySerializer()
+    next_steps = NextStepSerializer(many=True)
 
 
 class InvitationTokenSerializer(serializers.Serializer[Any]):
@@ -191,6 +302,8 @@ class InvitationAcceptNewSerializer(InvitationTokenSerializer):
 class InvitationPreviewSerializer(serializers.Serializer[Any]):
     organisation_name = serializers.CharField()
     email = serializers.EmailField()
+    full_name = serializers.CharField()
+    account_exists = serializers.BooleanField()
     role_name = serializers.CharField()
     invited_by = serializers.CharField()
     expires_at = serializers.DateTimeField()

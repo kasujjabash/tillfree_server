@@ -2,7 +2,7 @@
 
 ## 1. Refined layout
 
-Only directories marked ✅ are created in Phase 1–3. Everything else is created in the phase that needs it, not earlier.
+Only directories marked ✅ are created in Phases 1–4. Everything else is created in the phase that needs it, not earlier.
 
 ```
 .
@@ -24,10 +24,12 @@ Only directories marked ✅ are created in Phase 1–3. Everything else is creat
 │   ├── notifications/              ✅ P3 templates, preferences, deliveries, channel adapters (email, SMS, in-app)
 │   ├── documents/                  ✅ P3 file metadata, object-storage references, upload/download flow
 │   ├── events/                     ✅ P3 transactional outbox + relay (infrastructure for domain events)
-│   ├── reporting/                     P4
-│   ├── workflows/                     P4, only if two real use cases exist
-│   ├── integrations/                  P4+ (payment providers, webhooks)
-│   ├── shared/                        P4: people, customers, inventory, procurement, billing, finance
+│   ├── people/                     ✅ P4 staff profiles linked to memberships (encrypted personal details)
+│   ├── customers/                  ✅ P4 customer records, search
+│   ├── inventory/                  ✅ P4 products, suppliers, FEFO batches, stock movements, purchase orders, alerts
+│   ├── billing/                    ✅ P4 invoices, counter sales, payments, refunds, MTN MoMo adapter
+│   ├── finance/                    ✅ P4 daily aggregates, sales reports, CSV exports
+│   ├── workflows/                     only if two real use cases exist
 │   └── industries/                    P5: business, healthcare
 ├── tests/                          ✅ cross-cutting suites only: security/, performance/, migrations/
 ├── infrastructure/                 ✅ docker/, nginx/, scripts/, deployment/
@@ -82,7 +84,7 @@ flowchart TB
 | Rule | Checked by |
 |------|------------|
 | A domain imports another domain only via its `public.py` | `tests/architecture/test_boundaries.py` (parses every import) |
-| Domains depend downwards only: access → (subscriptions, notifications, documents) → organisations → (localisation, identity) → (events, audit); siblings never import each other | import-linter layers contract |
+| Domains depend downwards only: healthcare → finance → billing → (inventory, customers, people) → access → (subscriptions, notifications, documents) → organisations → (localisation, identity) → (events, audit, encryption); siblings never import each other | import-linter layers contract |
 | Inside a domain: `api` → `services` → `models`, never upwards | import-linter layers contract (per domain) |
 | The HTTP layer never writes to the database itself | `tests/architecture/test_boundaries.py` |
 | `common` never imports `apps` or `config` | import-linter forbidden contract |
@@ -99,6 +101,27 @@ Phase 2 moved memberships and invitations from `organisations` to `access`. They
 | events | Transactional outbox and handler registry ([ADR-0007](adr/0007-outbox-without-row-level-security.md)). |
 | notifications | Notification categories (declared in each domain's `notifications.py`), in-app inbox, email and SMS deliveries with retries, preferences, organisation-specific wording (placeholders only). |
 | documents | File metadata, presigned uploads/downloads to private S3-compatible storage, content sniffing, malware scanning, storage quota. |
+
+### Phase 4 domains
+
+| Domain | Owns |
+|--------|------|
+| people | Staff profiles for memberships: job title, department, employment dates; personal details (date of birth, national ID, emergency phone) encrypted and shown only with `people.staff.view_personal`. |
+| customers | Customer records (individuals and businesses), phone unique per organisation, search. |
+| inventory | Products and categories, suppliers, stock batches with expiry, append-only stock movements, FEFO allocation (`stock.py`), purchase orders, daily low/expiring/expired alerts, valuation. Procurement lives here: it is receiving stock. |
+| billing | Billing settings (VAT registration, tax-inclusive pricing), invoices and counter sales, payments (cash, card, bank, mobile money), voids, refunds, payment-provider accounts with encrypted credentials. Publishes `billing.invoice_issued`, `invoice_voided`, `invoice_refunded`, `payment_completed`. |
+| finance | Daily sales and payment aggregates maintained by billing events, sales and top-product reports, asynchronous CSV exports stored through documents. |
+
+Billing takes stock through `inventory.public`; finance reads billing only through events and `billing.public`. Healthcare and business experiences (Phase 5) build on these rather than duplicating them.
+
+### Healthcare
+
+| Domain | Owns |
+|--------|------|
+| encryption | One wrapped data key per organisation, `EncryptedTextField`/`EncryptedListField`, `blind_index` ([ADR-0008](adr/0008-patient-data-encryption.md)). Knows nothing about healthcare. |
+| healthcare | Patients, consent wording and decisions, care assignments, the patient access log, appointments. `policy.py` is the only place that decides which patients someone may see. |
+
+Healthcare is one domain (`apps/healthcare`) with split `models/` and `services/` packages, not one Django app per screen: the parts share the patient visibility policy and one `healthcare` entitlement.
 
 ## 4. Cross-domain communication
 

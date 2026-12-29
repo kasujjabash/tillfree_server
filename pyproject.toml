@@ -2,7 +2,6 @@
 name = "tillfree"
 version = "0.1.0"
 description = "Tillfree backend — the operating system for organisations."
-readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "django>=5.2.8,<5.3",                  # 5.2 LTS (security support to April 2028)
@@ -126,11 +125,15 @@ forbidden_modules = ["config"]
 name = "Domain layering: higher layers may use lower ones, never the reverse"
 type = "layers"
 layers = [
+    "apps.healthcare",
+    "apps.finance",
+    "apps.billing",
+    "apps.inventory | apps.customers | apps.people",
     "apps.access",
     "apps.subscriptions | apps.notifications | apps.documents",
     "apps.organisations",
     "apps.localisation | apps.identity",
-    "apps.events | apps.audit",
+    "apps.events | apps.audit | apps.encryption",
 ]
 # The HTTP layer of every domain sits above all domains and may use any public interface.
 # Tests may arrange data in any domain.
@@ -150,4 +153,11 @@ containers = [
     "apps.events",
     "apps.notifications",
     "apps.documents",
+    "apps.people",
+    "apps.customers",
+    "apps.inventory",
+    "apps.billing",
+    "apps.finance",
+    "apps.encryption",
+    "apps.healthcare",
 ]

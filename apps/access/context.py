@@ -37,7 +37,7 @@ def build_access_context(
             user=user,
             organisation=organisation,
             grants=selectors.grants_for(membership),
-            entitlements=entitlements_for(organisation.id),
+            entitlements=entitlements_for(organisation),
             amr=amr,
             session_id=session_id,
             require_mfa=settings.require_mfa,
@@ -53,7 +53,7 @@ def build_access_context(
         user=user,
         organisation=supported,
         grants=(Grant(registry.read_only_permissions(), None),),
-        entitlements=entitlements_for(supported.id),
+        entitlements=entitlements_for(supported),
         amr=amr,
         session_id=session_id,
         require_mfa=True,  # support access always needs two-step verification

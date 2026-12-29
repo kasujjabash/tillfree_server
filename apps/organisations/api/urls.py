@@ -9,6 +9,11 @@ router.register("departments", views.DepartmentViewSet, basename="department")
 
 urlpatterns: list[URLPattern | URLResolver] = [
     path(
+        "organisation-options/",
+        views.OrganisationOptionsView.as_view(),
+        name="organisation-options",
+    ),
+    path(
         "organisations/current/",
         views.CurrentOrganisationView.as_view(),
         name="organisation-current",

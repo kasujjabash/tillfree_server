@@ -7,6 +7,7 @@ is controlled by membership checks; everything else here is tenant-owned and und
 
 from typing import Any, ClassVar
 
+from django.contrib.postgres.fields import ArrayField
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
@@ -30,6 +31,13 @@ class Organisation(UUIDPrimaryKeyModel, TimeStampedModel):
         SUSPENDED = "suspended", _("Suspended")
         CLOSED = "closed", _("Closed")
 
+    class Size(models.TextChoices):
+        XS = "1-10", _("1–10 people")  # noqa: RUF001
+        S = "11-50", _("11–50 people")  # noqa: RUF001
+        M = "51-200", _("51–200 people")  # noqa: RUF001
+        L = "201-500", _("201–500 people")  # noqa: RUF001
+        XL = "501+", _("More than 500 people")
+
     name = models.CharField(_("name"), max_length=200)
     legal_name = models.CharField(_("legal name"), max_length=200, blank=True)
     slug = models.SlugField(_("slug"), max_length=80, unique=True)
@@ -47,6 +55,18 @@ class Organisation(UUIDPrimaryKeyModel, TimeStampedModel):
     status = models.CharField(
         _("status"), max_length=16, choices=Status.choices, default=Status.ACTIVE
     )
+
+    # Keys from the industry catalogue (apps/subscriptions/catalogue.py).
+    organisation_type = models.CharField(max_length=60, blank=True)
+    size = models.CharField(max_length=10, blank=True, choices=Size.choices)
+    contact_email = models.EmailField(max_length=254, blank=True)
+    contact_phone = models.CharField(max_length=16, blank=True, validators=[validate_e164_phone])
+    # A documents.FileObject. Not a foreign key: files are tenant-owned and this row is not.
+    logo_file_id = models.UUIDField(null=True, blank=True)
+    # What the organisation runs, chosen during onboarding. Decides its dashboard and is
+    # enforced on every request (docs/architecture/05-identity-and-access.md §6).
+    industries = ArrayField(models.CharField(max_length=50), default=list, blank=True)
+    modules = ArrayField(models.CharField(max_length=100), default=list, blank=True)
 
     class Meta:
         db_table = "organisations_organisation"
@@ -81,6 +101,8 @@ class OrganisationSettings(TenantModel):
         help_text=_("Members must sign in with two-step verification to use this organisation."),
     )
     financial_year_start_month = models.PositiveSmallIntegerField(default=1)
+    onboarding_completed_at = models.DateTimeField(null=True, blank=True)
+    next_steps_done = ArrayField(models.CharField(max_length=50), default=list, blank=True)
 
     class Meta:
         db_table = "organisations_organisationsettings"
@@ -114,6 +136,7 @@ class Branch(TenantModel):
         max_length=300, blank=True, help_text=_("Landmarks and directions to find the branch.")
     )
     is_active = models.BooleanField(default=True)
+    is_main = models.BooleanField(default=False)
 
     class Meta:
         db_table = "organisations_branch"
@@ -126,6 +149,11 @@ class Branch(TenantModel):
                 fields=["organisation", "code"],
                 condition=~models.Q(code=""),
                 name="organisations_branch_code_unique",
+            ),
+            models.UniqueConstraint(
+                fields=["organisation"],
+                condition=models.Q(is_main=True),
+                name="organisations_branch_one_main",
             ),
         ]
         indexes: ClassVar[list[models.Index]] = [
@@ -157,3 +185,22 @@ class Department(TenantModel):
 
     def __str__(self) -> str:
         return self.name
+
+
+class NumberSequence(TenantModel):
+    """Gap-free document numbers per organisation, key and period (e.g. invoices in 2026)."""
+
+    key = models.CharField(max_length=30)
+    period = models.CharField(max_length=10)
+    next_value = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        db_table = "organisations_numbersequence"
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["organisation", "key", "period"], name="organisations_sequence_unique"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.key}/{self.period}: {self.next_value}"

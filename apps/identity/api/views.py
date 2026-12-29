@@ -18,7 +18,7 @@ from common.exceptions import NotFoundError
 
 from ..authentication import AuthInfo
 from ..models import User
-from ..services import accounts, authentication, mfa, sessions
+from ..services import accounts, authentication, google, mfa, phone, sessions
 from . import serializers as s
 from .responses import clear_refresh_cookie, refresh_cookie_value, token_response
 
@@ -70,7 +70,9 @@ class RegisterView(PublicAuthView):
     def post(self, request: Request) -> Response:
         data = s.RegisterSerializer(data=request.data)
         data.is_valid(raise_exception=True)
-        accounts.register(**data.validated_data, ip_address=client_ip(request))
+        v = dict(data.validated_data)
+        v.pop("accept_terms")  # must be true; the time and version are stored
+        accounts.register(**v, ip_address=client_ip(request))
         return Response({"detail": ACCEPTED}, status=status.HTTP_202_ACCEPTED)
 
 
@@ -97,6 +99,14 @@ class ResendVerificationView(PublicAuthView):
 
 
 # ------------------------------------------------------------------ sign-in
+def _login_response(result: authentication.LoginResult, *, use_cookie: bool) -> Response:
+    if result.mfa_token:
+        return Response({"mfa_required": True, "mfa_token": result.mfa_token})
+    if result.tokens is None:  # pragma: no cover - a sign-in returns one of the two
+        raise RuntimeError("sign-in returned neither tokens nor an MFA challenge")
+    return token_response(result.tokens, use_cookie=use_cookie)
+
+
 class LoginView(PublicAuthView):
     throttle_scope = "auth_login"
 
@@ -106,16 +116,33 @@ class LoginView(PublicAuthView):
         data.is_valid(raise_exception=True)
         v = data.validated_data
         result = authentication.login(
-            email=v["email"],
+            identifier=v["identifier"],
             password=v["password"],
             client=_client(request, v["device_label"]),
+            persistent=v["remember_me"],
             request=request._request,
         )
-        if result.mfa_token:
-            return Response({"mfa_required": True, "mfa_token": result.mfa_token})
-        if result.tokens is None:  # pragma: no cover - login returns one of the two
-            raise RuntimeError("login returned neither tokens nor an MFA challenge")
-        return token_response(result.tokens, use_cookie=v["use_cookie"])
+        return _login_response(result, use_cookie=v["use_cookie"])
+
+
+class GoogleView(PublicAuthView):
+    """Sign in, or create an account, with Google. Creating one needs ``accept_terms``;
+    without it an unknown address answers 400 ``terms_required``."""
+
+    throttle_scope = "auth_login"
+
+    @extend_schema(request=s.GoogleSerializer, responses={200: s.LoginResponseSerializer})
+    def post(self, request: Request) -> Response:
+        data = s.GoogleSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        v = data.validated_data
+        result = google.sign_in(
+            credential=v["credential"],
+            accept_terms=v["accept_terms"],
+            client=_client(request, v["device_label"]),
+            persistent=v["remember_me"],
+        )
+        return _login_response(result, use_cookie=v["use_cookie"])
 
 
 class MFAVerifyView(PublicAuthView):
@@ -315,6 +342,30 @@ class MeView(AuthenticatedView):
         data = s.MeSerializer(_user(request), data=request.data, partial=True)
         data.is_valid(raise_exception=True)
         user = accounts.update_profile(_user(request), dict(data.validated_data))
+        return Response(s.MeSerializer(user).data)
+
+
+class PhoneCodeView(AuthenticatedView):
+    """Send a code to the phone number in the profile."""
+
+    throttle_scope = "auth_sms"
+
+    @extend_schema(request=None, responses={202: s.DetailSerializer})
+    def post(self, request: Request) -> Response:
+        phone.send_code(_user(request))
+        return Response({"detail": _("We sent you a code.")}, status=status.HTTP_202_ACCEPTED)
+
+
+class PhoneVerifyView(AuthenticatedView):
+    throttle_scope = "auth_mfa"
+
+    @extend_schema(request=s.CodeSerializer, responses={200: s.MeSerializer})
+    def post(self, request: Request) -> Response:
+        data = s.CodeSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        user = phone.verify_code(
+            _user(request), data.validated_data["code"], ip_address=client_ip(request)
+        )
         return Response(s.MeSerializer(user).data)
 
 

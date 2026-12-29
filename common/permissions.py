@@ -30,6 +30,8 @@ class PermissionDef:
     code: str  # "<module>.<resource>.<action>"
     description: str
     sensitivity: Sensitivity = Sensitivity.STANDARD
+    # Optional industry module (common.industries.ModuleDef.code) that must be switched on.
+    feature: str | None = None
 
     def __post_init__(self) -> None:
         if not _CODE.match(self.code):

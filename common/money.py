@@ -98,3 +98,8 @@ def money_amount_field(**kwargs: Any) -> models.DecimalField[Decimal, Decimal]:
     return models.DecimalField(
         max_digits=AMOUNT_MAX_DIGITS, decimal_places=AMOUNT_DECIMAL_PLACES, **kwargs
     )
+
+
+def quantity_field(**kwargs: Any) -> models.DecimalField[Decimal, Decimal]:
+    """Quantities of goods (pieces, kg, litres): 14 digits, 3 decimal places."""
+    return models.DecimalField(max_digits=14, decimal_places=3, **kwargs)

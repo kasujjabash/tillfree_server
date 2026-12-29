@@ -30,6 +30,7 @@ class IssuedTokens:
     refresh_token: str
     refresh_token_expires_at: datetime
     session_id: UUID
+    persistent: bool = True
 
 
 @dataclass(frozen=True)
@@ -39,11 +40,15 @@ class ClientInfo:
     device_label: str = ""
 
 
-def _sliding() -> timedelta:
+def _sliding(*, persistent: bool) -> timedelta:
+    if not persistent:
+        return timedelta(seconds=settings.SHORT_SESSION_SLIDING_SECONDS)
     return timedelta(seconds=settings.REFRESH_TOKEN_SLIDING_SECONDS)
 
 
-def _absolute() -> timedelta:
+def _absolute(*, persistent: bool) -> timedelta:
+    if not persistent:
+        return timedelta(seconds=settings.SHORT_SESSION_ABSOLUTE_SECONDS)
     return timedelta(seconds=settings.REFRESH_TOKEN_ABSOLUTE_SECONDS)
 
 
@@ -63,11 +68,14 @@ def _issue(session: AuthSession, now: datetime) -> IssuedTokens:
         refresh_token=raw,
         refresh_token_expires_at=min(session.expires_at, session.absolute_expires_at),
         session_id=session.id,
+        persistent=session.persistent,
     )
 
 
 @transaction.atomic
-def start_session(user: User, *, amr: Sequence[str], client: ClientInfo) -> IssuedTokens:
+def start_session(
+    user: User, *, amr: Sequence[str], client: ClientInfo, persistent: bool = True
+) -> IssuedTokens:
     now = timezone.now()
     session = AuthSession.objects.create(
         user=user,
@@ -77,8 +85,9 @@ def start_session(user: User, *, amr: Sequence[str], client: ClientInfo) -> Issu
         amr=list(amr),
         auth_time=now,
         last_used_at=now,
-        expires_at=now + _sliding(),
-        absolute_expires_at=now + _absolute(),
+        expires_at=now + _sliding(persistent=persistent),
+        absolute_expires_at=now + _absolute(persistent=persistent),
+        persistent=persistent,
     )
     User.objects.filter(pk=user.pk).update(last_login=now)
     record(
@@ -122,7 +131,9 @@ def refresh_session(raw_refresh_token: str, *, client: ClientInfo) -> IssuedToke
             token.rotated_at = now
             token.save(update_fields=["rotated_at"])
             session.last_used_at = now
-            session.expires_at = min(now + _sliding(), session.absolute_expires_at)
+            session.expires_at = min(
+                now + _sliding(persistent=session.persistent), session.absolute_expires_at
+            )
             session.save(update_fields=["last_used_at", "expires_at", "updated_at"])
             return _issue(session, now)
     # Raised after the transaction commits so the revocation is kept.

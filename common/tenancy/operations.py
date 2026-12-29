@@ -34,11 +34,16 @@ class EnableTenantRLS(Operation):
     reduces_to_sql = True
 
     def __init__(
-        self, model_name: str, column: str = "organisation_id", user_column: str | None = None
+        self,
+        model_name: str,
+        column: str = "organisation_id",
+        user_column: str | None = None,
+        append_only: bool = False,
     ) -> None:
         self.model_name = model_name
         self.column = column
         self.user_column = user_column
+        self.append_only = append_only
 
     def deconstruct(self) -> tuple[str, list[Any], dict[str, Any]]:
         kwargs: dict[str, Any] = {}
@@ -46,6 +51,8 @@ class EnableTenantRLS(Operation):
             kwargs["column"] = self.column
         if self.user_column:
             kwargs["user_column"] = self.user_column
+        if self.append_only:
+            kwargs["append_only"] = True
         return (self.__class__.__qualname__, [self.model_name], kwargs)
 
     def state_forwards(self, app_label: str, state: ProjectState) -> None:
@@ -78,6 +85,16 @@ class EnableTenantRLS(Operation):
             )
         schema_editor.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         schema_editor.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
+        if self.append_only:
+            # Ledgers: rows can be read and added, never changed or removed.
+            schema_editor.execute(
+                f"CREATE POLICY {POLICY_NAME} ON {table} FOR SELECT USING ({read_condition})"
+            )
+            schema_editor.execute(
+                f"CREATE POLICY {POLICY_NAME}_insert ON {table} "
+                f"FOR INSERT WITH CHECK ({org_condition})"
+            )
+            return
         # Writes always require the organisation context, even on bridge tables.
         schema_editor.execute(
             f"CREATE POLICY {POLICY_NAME} ON {table} "
@@ -95,6 +112,7 @@ class EnableTenantRLS(Operation):
         if table is None:
             return
         schema_editor.execute(f"DROP POLICY IF EXISTS {POLICY_NAME} ON {table}")
+        schema_editor.execute(f"DROP POLICY IF EXISTS {POLICY_NAME}_insert ON {table}")
         schema_editor.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
         schema_editor.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")
 

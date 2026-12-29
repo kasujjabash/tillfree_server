@@ -22,7 +22,10 @@ from django.utils.translation import gettext_lazy as _
 
 from apps.audit.public import record
 from apps.identity.public import User
+from apps.organisations.public import Organisation
 from common.exceptions import BusinessRuleViolation, ConflictError, NotFoundError
+from common.tenancy.context import get_current_organisation_id
+from common.tenancy.exceptions import TenantContextMissing
 
 from .inspection import scanner, sniff
 from .models import FileObject
@@ -32,6 +35,7 @@ logger = structlog.get_logger("tillfree.documents")
 
 UPLOAD_URL_SECONDS = 300
 DOWNLOAD_URL_SECONDS = 60
+LOGO_URL_SECONDS = 3600
 SNIFF_BYTES = 16
 
 
@@ -199,6 +203,32 @@ def download_url(file: FileObject, *, user: User) -> tuple[str, Any]:
     return url, timezone.now() + timedelta(seconds=DOWNLOAD_URL_SECONDS)
 
 
+def ensure_usable_as_logo(file: FileObject) -> None:
+    if (
+        file.status != FileObject.Status.AVAILABLE
+        or not file.content_type.startswith("image/")
+        or file.classification == FileObject.Classification.SENSITIVE
+    ):
+        raise BusinessRuleViolation(
+            _("Choose an uploaded PNG, JPEG or WebP image."), code="invalid_logo", field="file"
+        )
+
+
+def logo_link(organisation: Organisation) -> dict[str, Any]:
+    """A short-lived link for any member. Not audited: every page shows the logo."""
+    file = get_file(organisation.logo_file_id) if organisation.logo_file_id else None
+    if file is None or file.status != FileObject.Status.AVAILABLE:
+        return {"file": None, "url": None, "expires_at": None}
+    url = storage().presign_download(
+        file.storage_key,
+        filename=file.original_name,
+        content_type=file.content_type,
+        expires_in=LOGO_URL_SECONDS,
+    )
+    expires_at = timezone.now() + timedelta(seconds=LOGO_URL_SECONDS)
+    return {"file": file.id, "url": url, "expires_at": expires_at}
+
+
 @transaction.atomic
 def delete_file(file: FileObject, *, user: User) -> None:
     file_id, organisation_id, key = file.id, file.organisation_id, file.storage_key
@@ -231,4 +261,30 @@ def require_file(file_id: UUID | str) -> FileObject:
     file = get_file(file_id)
     if file is None:
         raise NotFoundError(_("File not found."))
+    return file
+
+
+def store_generated_file(
+    *, user: User, name: str, content_type: str, data: bytes, purpose: str, classification: str
+) -> FileObject:
+    """Save a file the server produced itself (e.g. an export). It is trusted content, so it
+    is available immediately without the upload checks. Runs in the tenant context."""
+    organisation_id = get_current_organisation_id()
+    if organisation_id is None:
+        raise TenantContextMissing("store_generated_file needs a tenant context.")
+    file = FileObject(
+        original_name=name[:255],
+        declared_content_type=content_type,
+        content_type=content_type,
+        size_bytes=max(len(data), 1),
+        sha256=hashlib.sha256(data).hexdigest(),
+        status=FileObject.Status.AVAILABLE,
+        classification=classification,
+        purpose=purpose,
+        uploaded_by=user,
+        uploaded_at=timezone.now(),
+    )
+    file.storage_key = f"org/{organisation_id}/files/{file.id}"
+    storage().put(file.storage_key, data, content_type)
+    file.save()
     return file
